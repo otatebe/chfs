@@ -26,6 +26,7 @@
 #include "file.h"
 #include "backend.h"
 #include "timespec.h"
+#include "lock.h"
 #include "log.h"
 
 #ifndef USE_XATTR
@@ -301,9 +302,10 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	return (r < 0 ? r : fd);
 }
 
-int
-fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
-	uint32_t emode, size_t chunk_size, const void *buf, size_t size)
+static int
+fs_inode_create_unlocked(char *key, size_t key_size, uint32_t uid,
+	uint32_t gid, uint32_t emode, size_t chunk_size, const void *buf,
+	size_t size)
 {
 	char *p;
 	mode_t mode = MODE_MASK(emode);
@@ -355,8 +357,25 @@ fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
 	return (fs_err(r, diag));
 }
 
+/* a flush running concurrently keeps the chunk dirty */
 int
-fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,
+fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
+	uint32_t emode, size_t chunk_size, const void *buf, size_t size)
+{
+	int r;
+	static const char diag[] = "fs_inode_create";
+
+	if (path_backend_root())
+		kv_lock_write(key, key_size, diag, size, 0);
+	r = fs_inode_create_unlocked(key, key_size, uid, gid, emode,
+		chunk_size, buf, size);
+	if (path_backend_root())
+		kv_unlock(key, key_size);
+	return (r);
+}
+
+static int
+fs_inode_create_stat_unlocked(char *key, size_t key_size, struct fs_stat *st,
 	const void *buf, size_t size)
 {
 	char *p;
@@ -393,6 +412,22 @@ fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,
 		utimensat(AT_FDCWD, p, times, AT_SYMLINK_NOFOLLOW);
 	}
 	free(p);
+	return (r);
+}
+
+/* a flush running concurrently keeps the chunk dirty */
+int
+fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,
+	const void *buf, size_t size)
+{
+	int r;
+	static const char diag[] = "fs_inode_create_stat";
+
+	if (path_backend_root())
+		kv_lock_write(key, key_size, diag, size, 0);
+	r = fs_inode_create_stat_unlocked(key, key_size, st, buf, size);
+	if (path_backend_root())
+		kv_unlock(key, key_size);
 	return (r);
 }
 
@@ -621,8 +656,8 @@ rmdir_r(const char *dir)
 	return (r);
 }
 
-int
-fs_inode_truncate(char *key, size_t key_size, off_t len)
+static int
+fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 {
 	char *p;
 	int r, fd;
@@ -647,6 +682,21 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 	}
 	free(p);
 	return (fs_err(r, diag));
+}
+
+/* a flush running concurrently keeps the chunk dirty */
+int
+fs_inode_truncate(char *key, size_t key_size, off_t len)
+{
+	int r;
+	static const char diag[] = "fs_inode_truncate";
+
+	if (path_backend_root())
+		kv_lock_write(key, key_size, diag, len, 0);
+	r = fs_inode_truncate_unlocked(key, key_size, len);
+	if (path_backend_root())
+		kv_unlock(key, key_size);
+	return (r);
 }
 
 int
@@ -744,7 +794,8 @@ fs_inode_unlink_chunk_all(char *path, int i)
 int
 fs_inode_flush(void *key, size_t key_size)
 {
-	int index, keylen, r = KV_SUCCESS, src_fd, flags;
+	int index, keylen, r = KV_SUCCESS, src_fd, flags, dirty_flush;
+	unsigned long write_count;
 	size_t chunk_size;
 	int16_t cache_flags;
 	char *dst, *p, *buf, sym_buf[PATH_MAX];
@@ -767,6 +818,8 @@ fs_inode_flush(void *key, size_t key_size)
 		r = KV_ERR_NO_BACKEND_PATH;
 		goto free_p;
 	}
+	/* detects writes during the flush, which keep the chunk dirty */
+	write_count = kv_lock_flush_start(key, key_size, diag, 0, 0);
 	if (lstat(p, &sb) == -1) {
 		r = fs_err(-errno, diag);
 		goto free_dst;
@@ -834,11 +887,24 @@ close_src_fd:
 	close(src_fd);
 free_dst:
 	free(dst);
+	dirty_flush = kv_lock_flush(key, key_size, diag, 0, 0, write_count);
 	if (r == KV_SUCCESS && S_ISREG(sb.st_mode)) {
-		r = set_metadata(p, chunk_size,
-		    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
-		r = fs_err(r, diag);
+		if (dirty_flush) {
+			/*
+			 * the chunk was written during the flush.  It is
+			 * flushed again since a write to another key that
+			 * shares the lock does not enqueue this key
+			 */
+			log_info("%s: %s: dirty flush", diag, p);
+			fs_inode_flush_enq(key, key_size);
+		} else {
+			r = set_metadata(p, chunk_size,
+			    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
+			r = fs_err(r, diag);
+		}
 	}
+	kv_unlock_flush(key, key_size);
+	kv_flush_end(key, key_size);
 free_p:
 	if (r == KV_ERR_NO_ENTRY || r == KV_SUCCESS)
 		log_info("%s: %s: %s", diag, p, kv_err_string(r));

@@ -197,7 +197,7 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 	int r;
 	static const char diag[] = "fs_inode_write";
 
-	kv_lock(key, key_size, diag, *size, offset);
+	kv_lock_write(key, key_size, diag, *size, offset);
 	r = kv_pget(key, key_size, 0, &inode, &s);
 	if (r != KV_SUCCESS) {
 		r = fs_inode_create_data(key, key_size, 0, 0, mode, chunk_size,
@@ -258,7 +258,7 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 	int r;
 	static const char diag[] = "fs_inode_truncate";
 
-	kv_lock(key, key_size, diag, len, 0);
+	kv_lock_write(key, key_size, diag, len, 0);
 	r = kv_pget(key, key_size, 0, &inode, &s);
 	if (r != KV_SUCCESS) {
 		kv_unlock(key, key_size);
@@ -321,6 +321,8 @@ struct flush_cb_arg {
 	int index;
 	void *key;
 	size_t key_size;
+	unsigned long write_count;
+	int dirty_flush;
 };
 
 #include <sys/stat.h>
@@ -341,7 +343,6 @@ flush_cb(const char *value, size_t value_size, void *arg)
 		return;
 	}
 
-	kv_lock_flush_start(a->key, a->key_size, diag, inode->size, 0);
 	if (S_ISREG(mode))
 		goto regular_file;
 
@@ -371,13 +372,16 @@ regular_file:
 	r = backend_write(a->dst, flags, mode, value + fs_msize, inode->size,
 		a->index * inode->chunk_size);
 done:
-	dirty_flush = kv_lock_flush(a->key, a->key_size, diag, inode->size, 0);
+	dirty_flush = kv_lock_flush(a->key, a->key_size, diag, inode->size, 0,
+		a->write_count);
 	if (r == KV_SUCCESS && !dirty_flush) {
 		inode->flags = (inode->flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE;
 		kv_persist(&inode->flags, sizeof(inode->flags));
-	} else if (dirty_flush)
+	} else if (dirty_flush) {
 		log_info("%s: %s: dirty flush: %s", diag, a->dst,
 				kv_err_string(r));
+		a->dirty_flush = 1;
+	}
 	else
 		log_error("%s: %s: %s", diag, a->dst, kv_err_string(r));
 	kv_unlock_flush(a->key, a->key_size);
@@ -413,7 +417,21 @@ fs_inode_flush(void *key, size_t key_size)
 		arg->index = index;
 		arg->key = key;
 		arg->key_size = key_size;
+		/*
+		 * the flush is serialized outside of the callback, which
+		 * may block updates of the key in pmemkv
+		 */
+		arg->write_count = kv_lock_flush_start(key, key_size, diag,
+			0, 0);
+		arg->dirty_flush = 0;
 		r = kv_get_cb(key, key_size, flush_cb, arg);
+		kv_flush_end(key, key_size);
+		/*
+		 * flushed again since a write to another key that shares the
+		 * lock does not enqueue this key
+		 */
+		if (arg->dirty_flush)
+			fs_inode_flush_enq(key, key_size);
 		free(arg);
 	}
 	free(dst);
