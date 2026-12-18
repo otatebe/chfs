@@ -117,9 +117,15 @@ inode_create(hg_handle_t h)
 				HG_Error_to_string(ret));
 			err = KV_ERR_SERVER_DOWN;
 		}
-	} else
+	} else {
+		/* a flush running concurrently keeps the chunk dirty */
+		if (path_backend_root())
+			kv_lock_write(in.key.v, in.key.s, diag, in.value.s, 0);
 		err = fs_inode_create(in.key.v, in.key.s, in.uid, in.gid,
 			in.mode, in.chunk_size, in.value.v, in.value.s);
+		if (path_backend_root())
+			kv_unlock(in.key.v, in.key.s);
+	}
 	free(target);
 	if (err != KV_SUCCESS)
 		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
@@ -220,7 +226,7 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	static const char diag[] = "fs_write";
 
 	if (path_backend_root())
-		kv_lock(key, key_size, diag, *size, offset);
+		kv_lock_write(key, key_size, diag, *size, offset);
 	if (path_backend_root() && offset > 0 &&
 		fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS) {
 		bdata = backend_read_cache_local(key, key_size, chunk_size,
@@ -753,7 +759,12 @@ inode_truncate(hg_handle_t h)
 			err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
+		/* a flush running concurrently keeps the chunk dirty */
+		if (path_backend_root())
+			kv_lock_write(in.key.v, in.key.s, diag, in.len, 0);
 		err = fs_inode_truncate(in.key.v, in.key.s, in.len);
+		if (path_backend_root())
+			kv_unlock(in.key.v, in.key.s);
 		if (err == KV_ERR_NO_ENTRY) {
 			err = backend_stat(in.key.v, in.key.s, 0, 0, NULL);
 			if (err == KV_ERR_NO_BACKEND_PATH)

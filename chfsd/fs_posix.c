@@ -26,6 +26,7 @@
 #include "file.h"
 #include "backend.h"
 #include "timespec.h"
+#include "lock.h"
 #include "log.h"
 
 #ifndef USE_XATTR
@@ -744,7 +745,7 @@ fs_inode_unlink_chunk_all(char *path, int i)
 int
 fs_inode_flush(void *key, size_t key_size)
 {
-	int index, keylen, r = KV_SUCCESS, src_fd, flags;
+	int index, keylen, r = KV_SUCCESS, src_fd, flags, dirty_flush;
 	size_t chunk_size;
 	int16_t cache_flags;
 	char *dst, *p, *buf, sym_buf[PATH_MAX];
@@ -767,6 +768,8 @@ fs_inode_flush(void *key, size_t key_size)
 		r = KV_ERR_NO_BACKEND_PATH;
 		goto free_p;
 	}
+	/* detects writes during the flush, which keep the chunk dirty */
+	kv_lock_flush_start(key, key_size, diag, 0, 0);
 	if (lstat(p, &sb) == -1) {
 		r = fs_err(-errno, diag);
 		goto free_dst;
@@ -834,11 +837,23 @@ close_src_fd:
 	close(src_fd);
 free_dst:
 	free(dst);
+	dirty_flush = kv_lock_flush(key, key_size, diag, 0, 0);
 	if (r == KV_SUCCESS && S_ISREG(sb.st_mode)) {
-		r = set_metadata(p, chunk_size,
-		    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
-		r = fs_err(r, diag);
+		if (dirty_flush) {
+			/*
+			 * the chunk was written during the flush.  It is
+			 * flushed again since a write to another key that
+			 * shares the lock does not enqueue this key
+			 */
+			log_info("%s: %s: dirty flush", diag, p);
+			fs_inode_flush_enq(key, key_size);
+		} else {
+			r = set_metadata(p, chunk_size,
+			    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
+			r = fs_err(r, diag);
+		}
 	}
+	kv_unlock_flush(key, key_size);
 free_p:
 	if (r == KV_ERR_NO_ENTRY || r == KV_SUCCESS)
 		log_info("%s: %s: %s", diag, p, kv_err_string(r));

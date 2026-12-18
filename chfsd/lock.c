@@ -86,6 +86,14 @@ kv_lock_internal(char *key, size_t key_size, const char *diag, size_t size,
 void
 kv_lock(char *key, size_t key_size, const char *diag, size_t size, off_t off)
 {
+	kv_lock_internal(key, key_size, diag, size, off);
+}
+
+/* locks for an update, which keeps the chunk being flushed dirty */
+void
+kv_lock_write(char *key, size_t key_size, const char *diag, size_t size,
+	off_t off)
+{
 	int n;
 
 	n = kv_lock_internal(key, key_size, diag, size, off);
