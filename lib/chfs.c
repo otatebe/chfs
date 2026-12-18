@@ -419,8 +419,9 @@ int
 chfs_term_without_sync()
 {
 	fd_table_term();
-	fs_client_term();
+	/* margo_finalize() may finalize Argobots, which ABT_mutex_free needs */
 	ring_list_term();
+	fs_client_term();
 
 	initialized = 0;
 
