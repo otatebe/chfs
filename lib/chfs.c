@@ -240,6 +240,49 @@ chfs_initialized()
 	return (initialized);
 }
 
+/*
+ * When the standard input, output or error is closed, for example after exec
+ * from a process whose standard output is redirected to a file of CHFS by
+ * CHFS-zpoline, it would be used by a file descriptor of Mercury such as a
+ * socket.  Then, the output to it would be sent to the socket.  To avoid
+ * this, closed ones are opened to /dev/null until chfs_term().  The standard
+ * input is opened write-only, and the standard output and error are opened
+ * read-only, so that the access fails by EBADF as if it is closed.
+ */
+static int stdio_reserved;
+
+static void
+stdio_reserve(void)
+{
+	int fd, nfd;
+
+	for (fd = 0; fd <= 2; ++fd) {
+		if (fcntl(fd, F_GETFD) != -1 || errno != EBADF)
+			continue;
+		nfd = open("/dev/null", (fd == 0 ? O_WRONLY : O_RDONLY) |
+			O_CLOEXEC);
+		if (nfd == -1)
+			break;
+		if (nfd != fd) {
+			/* should not happen since nfd is the lowest */
+			close(nfd);
+			break;
+		}
+		stdio_reserved |= 1 << fd;
+	}
+}
+
+static void
+stdio_release(void)
+{
+	int fd;
+
+	for (fd = 0; fd <= 2; ++fd)
+		if (stdio_reserved & (1 << fd))
+			close(fd);
+	stdio_reserved = 0;
+}
+
 int
 chfs_init(const char *server)
 {
@@ -332,6 +375,7 @@ chfs_init(const char *server)
 	if (server == NULL)
 		log_fatal("chfs_init: no protocol");
 
+	stdio_reserve();
 	mid = client_margo_init(server, proto);
 	free(proto);
 	if (mid == MARGO_INSTANCE_NULL)
@@ -403,6 +447,7 @@ chfs_init_margo()
 	if (server == NULL)
 		log_fatal("%s: no protocol", diag);
 
+	stdio_reserve();
 	mid = client_margo_init(server, proto);
 	free(proto);
 	if (mid == MARGO_INSTANCE_NULL)
@@ -423,6 +468,7 @@ chfs_term_without_sync()
 	ring_list_term();
 
 	initialized = 0;
+	stdio_release();
 
 	log_info("chfs_term");
 	return (0);
