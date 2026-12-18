@@ -374,8 +374,8 @@ fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
 	return (r);
 }
 
-int
-fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,
+static int
+fs_inode_create_stat_unlocked(char *key, size_t key_size, struct fs_stat *st,
 	const void *buf, size_t size)
 {
 	char *p;
@@ -412,6 +412,22 @@ fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,
 		utimensat(AT_FDCWD, p, times, AT_SYMLINK_NOFOLLOW);
 	}
 	free(p);
+	return (r);
+}
+
+/* a flush running concurrently keeps the chunk dirty */
+int
+fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,
+	const void *buf, size_t size)
+{
+	int r;
+	static const char diag[] = "fs_inode_create_stat";
+
+	if (path_backend_root())
+		kv_lock_write(key, key_size, diag, size, 0);
+	r = fs_inode_create_stat_unlocked(key, key_size, st, buf, size);
+	if (path_backend_root())
+		kv_unlock(key, key_size);
 	return (r);
 }
 
@@ -888,6 +904,7 @@ free_dst:
 		}
 	}
 	kv_unlock_flush(key, key_size);
+	kv_flush_end(key, key_size);
 free_p:
 	if (r == KV_ERR_NO_ENTRY || r == KV_SUCCESS)
 		log_info("%s: %s: %s", diag, p, kv_err_string(r));
