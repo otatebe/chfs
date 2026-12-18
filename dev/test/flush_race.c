@@ -11,17 +11,22 @@
 #include <chfs.h>
 
 /*
- * usage: flush_race backend_dir
+ * usage: flush_race backend_dir [hold_sec]
  *
  * Writes a chunk while it is being flushed, and checks that the new data
  * is also flushed to the backend.  The flush is held in open(2) of the
  * backend file by a read lease on it.  The lease holder is notified by
  * SIGIO after the flush read the chunk.
+ *
+ * The lease is held for hold_sec seconds after the write.  When it is
+ * longer than the flush interval of chfsd, the flush enqueued by the write
+ * is also held by another flush thread, and the two flushes of the chunk
+ * run concurrently.
  */
 
 #define FILE_NAME	"flush-race"
 #define CHUNK_SIZE	4096
-#define TIMEOUT		30
+#define TIMEOUT		60
 
 static int
 write_chunk(int c)
@@ -95,18 +100,30 @@ read_chfs(void)
 	return (uniform(FILE_NAME, buf, r));
 }
 
+static void
+sync_timeout(int sig)
+{
+	static const char msg[] = "chfs_sync does not return\nFAIL\n";
+
+	if (write(2, msg, sizeof msg - 1) == -1)
+		_exit(1);
+	_exit(1);
+}
+
 int
 main(int argc, char *argv[])
 {
 	char path[4096];
 	struct timespec ts = { TIMEOUT, 0 };
 	sigset_t sigs;
-	int fd, bfd, c, cc;
+	int fd, bfd, c, cc, hold = 0;
 
-	if (argc != 2) {
-		fprintf(stderr, "usage: flush_race backend_dir\n");
+	if (argc != 2 && argc != 3) {
+		fprintf(stderr, "usage: flush_race backend_dir [hold_sec]\n");
 		return (2);
 	}
+	if (argc == 3)
+		hold = atoi(argv[2]);
 	snprintf(path, sizeof path, "%s/%s", argv[1], FILE_NAME);
 
 	/* SIGIO is received by sigtimedwait() */
@@ -154,10 +171,16 @@ main(int argc, char *argv[])
 	/* 'C' is written while 'B' is being flushed */
 	if (write_chunk('C'))
 		return (2);
+	if (hold > 0)
+		sleep(hold);
 	fcntl(bfd, F_SETLEASE, F_UNLCK);
 	close(bfd);
 
+	/* the flushes should not be repeated forever */
+	signal(SIGALRM, sync_timeout);
+	alarm(TIMEOUT);
 	chfs_sync();
+	alarm(0);
 	c = read_backend(path);
 	cc = read_chfs();
 	chfs_unlink(FILE_NAME);

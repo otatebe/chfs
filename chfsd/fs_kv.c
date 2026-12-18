@@ -332,6 +332,7 @@ flush_cb(const char *value, size_t value_size, void *arg)
 	struct inode *inode = (void *)value;
 	mode_t mode = MODE_MASK(inode->mode);
 	int r, flags, dirty_flush;
+	unsigned long write_count;
 	static const char diag[] = "flush_cb";
 
 	log_debug("%s: dst=%s flags=%d size=%ld", diag, a->dst, inode->flags,
@@ -341,7 +342,8 @@ flush_cb(const char *value, size_t value_size, void *arg)
 		return;
 	}
 
-	kv_lock_flush_start(a->key, a->key_size, diag, inode->size, 0);
+	write_count = kv_lock_flush_start(a->key, a->key_size, diag,
+		inode->size, 0);
 	if (S_ISREG(mode))
 		goto regular_file;
 
@@ -371,7 +373,8 @@ regular_file:
 	r = backend_write(a->dst, flags, mode, value + fs_msize, inode->size,
 		a->index * inode->chunk_size);
 done:
-	dirty_flush = kv_lock_flush(a->key, a->key_size, diag, inode->size, 0);
+	dirty_flush = kv_lock_flush(a->key, a->key_size, diag, inode->size, 0,
+		write_count);
 	if (r == KV_SUCCESS && !dirty_flush) {
 		inode->flags = (inode->flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE;
 		kv_persist(&inode->flags, sizeof(inode->flags));
