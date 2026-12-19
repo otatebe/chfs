@@ -2,6 +2,11 @@ struct stat;
 
 int chfs_init(const char *server);
 int chfs_init_margo();
+void chfs_fork_prepare(void);
+void chfs_fork_parent(void);
+void chfs_fork_child(void);
+void chfs_fork_cancel(void);
+void chfs_exec_prepare(void);
 int chfs_initialized();
 int chfs_term();
 int chfs_term_without_sync();

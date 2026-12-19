@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -32,6 +33,21 @@ static int chfs_async_access = 0;
 static int chfs_buf_size = -1;	/* if not set, set this to the chunk size */
 static int initialized = 0;
 
+/*
+ * The file position of a regular file is kept in a slot of a shared memory
+ * so that it is shared by the parent and the child after fork as other file
+ * systems.  A slot is allocated by open and create, and is released when the
+ * last process closes it.  chfs_fork_prepare() increments the reference
+ * count of every slot in use before fork.
+ */
+static struct fd_shared {
+	long ref;
+	off_t pos;
+} *fd_shared;
+#ifndef FD_SHARED_NUM
+#define FD_SHARED_NUM	4096
+#endif
+
 static ABT_mutex fd_mutex;
 static int fd_table_size;
 static struct fd_table {
@@ -39,7 +55,8 @@ static struct fd_table {
 	mode_t mode;
 	int cache_flags;
 	int chunk_size;
-	off_t pos;
+	off_t pos;	/* private file position, or of a directory */
+	struct fd_shared *shared;	/* NULL if the position is private */
 	char *buf;
 	int buf_size;
 	off_t buf_off, buf_pos;
@@ -103,6 +120,7 @@ fd_table_entry_init(int start, int end)
 			return (-1);
 		fd_table[i]->path = NULL;
 		fd_table[i]->buf = NULL;
+		fd_table[i]->shared = NULL;
 		ABT_mutex_create(&fd_table[i]->mutex);
 	}
 	return (0);
@@ -118,6 +136,45 @@ fd_table_init()
 	if (fd_table_entry_init(0, fd_table_size))
 		log_fatal("fd_table_init: no memory");
 	ABT_mutex_create(&fd_mutex);
+
+	fd_shared = mmap(NULL, sizeof(*fd_shared) * FD_SHARED_NUM,
+		PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0);
+	if (fd_shared == MAP_FAILED) {
+		log_error("fd_table_init: %s, the file position is not "
+			"shared after fork", strerror(errno));
+		fd_shared = NULL;
+	}
+}
+
+static struct fd_shared *
+fd_shared_alloc(void)
+{
+	long zero;
+	int i;
+
+	if (fd_shared == NULL)
+		return (NULL);
+	for (i = 0; i < FD_SHARED_NUM; ++i) {
+		zero = 0;
+		if (__atomic_compare_exchange_n(&fd_shared[i].ref, &zero, 1, 0,
+			__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&fd_shared[i].pos, 0,
+				__ATOMIC_RELAXED);
+			return (&fd_shared[i]);
+		}
+	}
+	log_notice("fd_shared_alloc: no slot, the file position is not "
+		"shared after fork");
+	return (NULL);
+}
+
+static void
+fd_shared_release(struct fd_table *tab)
+{
+	if (tab->shared == NULL)
+		return;
+	__atomic_sub_fetch(&tab->shared->ref, 1, __ATOMIC_ACQ_REL);
+	tab->shared = NULL;
 }
 
 static void
@@ -126,6 +183,7 @@ fd_table_term()
 	int i;
 
 	for (i = 0; i < fd_table_size; ++i) {
+		fd_shared_release(fd_table[i]);
 		free(fd_table[i]->path);
 		free(fd_table[i]->buf);
 		ABT_mutex_free(&fd_table[i]->mutex);
@@ -137,6 +195,11 @@ fd_table_term()
 	fd_table = NULL;
 
 	ABT_mutex_free(&fd_mutex);
+
+	/* the slots are not released since they may be used by others */
+	if (fd_shared != NULL)
+		munmap(fd_shared, sizeof(*fd_shared) * FD_SHARED_NUM);
+	fd_shared = NULL;
 }
 
 static char *
@@ -491,6 +554,7 @@ create_fd_unlocked(const char *path, uint32_t mode, int chunk_size)
 	tab->cache_flags = FLAGS_FROM_MODE(mode);
 	tab->chunk_size = chunk_size;
 	tab->pos = 0;
+	tab->shared = S_ISDIR(tab->mode) ? NULL : fd_shared_alloc();
 	tab->buf_pos = 0;
 	tab->buf_dirty = 0;
 	tab->buf_err = 0;
@@ -511,6 +575,7 @@ create_fd(const char *path, uint32_t mode, int chunk_size)
 static void
 clear_fd_table(struct fd_table *tab)
 {
+	fd_shared_release(tab);
 	free(tab->path);
 	tab->path = NULL;
 	free(tab->buf);
@@ -540,14 +605,22 @@ clear_fd_unlocked(int fd)
 	return (0);
 }
 
+static struct fd_table *get_fd_table(int fd);
+
+/* tab->mutex is locked not to be cleared during fd_foreach() */
 static int
 clear_fd(int fd)
 {
+	struct fd_table *tab = get_fd_table(fd);
 	int r;
 
+	if (tab == NULL)
+		return (-1); /* EBADF */
+	ABT_mutex_lock(tab->mutex);
 	ABT_mutex_lock(fd_mutex);
 	r = clear_fd_unlocked(fd);
 	ABT_mutex_unlock(fd_mutex);
+	ABT_mutex_unlock(tab->mutex);
 	return (r);
 }
 
@@ -568,6 +641,7 @@ static off_t
 fd_pos_set(int fd, off_t pos)
 {
 	struct fd_table *tab = get_fd_table(fd);
+	struct fd_shared *shared;
 
 	if (tab == NULL)
 		return (-1); /* EBADF */
@@ -576,7 +650,11 @@ fd_pos_set(int fd, off_t pos)
 		return (-1);
 	}
 	ABT_mutex_lock(tab->mutex);
-	tab->pos = pos;
+	shared = tab->shared;
+	if (shared)
+		__atomic_store_n(&shared->pos, pos, __ATOMIC_RELAXED);
+	else
+		tab->pos = pos;
 	ABT_mutex_unlock(tab->mutex);
 	return (pos);
 }
@@ -585,12 +663,17 @@ static off_t
 fd_pos_get(int fd)
 {
 	struct fd_table *tab = get_fd_table(fd);
+	struct fd_shared *shared;
 	off_t pos;
 
 	if (tab == NULL)
 		return (-1); /* EBADF */
 	ABT_mutex_lock(tab->mutex);
-	pos = tab->pos;
+	shared = tab->shared;
+	if (shared)
+		pos = __atomic_load_n(&shared->pos, __ATOMIC_RELAXED);
+	else
+		pos = tab->pos;
 	ABT_mutex_unlock(tab->mutex);
 	return (pos);
 }
@@ -599,17 +682,33 @@ static off_t
 fd_pos_fetch_and_add(int fd, off_t size)
 {
 	struct fd_table *tab = get_fd_table(fd);
+	struct fd_shared *shared;
 	off_t pos;
 
 	if (tab == NULL)
 		return (-1); /* EBADF */
 	ABT_mutex_lock(tab->mutex);
-	pos = tab->pos;
-	if (pos + size >= 0)
-		tab->pos = pos + size;
-	else {
-		errno = EINVAL;
-		pos = -1;
+	/* tab->shared may be released by close in another thread */
+	shared = tab->shared;
+	if (shared) {
+		/* the position may be updated by other processes */
+		pos = __atomic_load_n(&shared->pos, __ATOMIC_RELAXED);
+		do {
+			if (pos + size < 0) {
+				errno = EINVAL;
+				pos = -1;
+				break;
+			}
+		} while (!__atomic_compare_exchange_n(&shared->pos, &pos,
+			pos + size, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	} else {
+		pos = tab->pos;
+		if (pos + size >= 0)
+			tab->pos = pos + size;
+		else {
+			errno = EINVAL;
+			pos = -1;
+		}
 	}
 	ABT_mutex_unlock(tab->mutex);
 	return (pos);
@@ -1234,6 +1333,142 @@ chfs_close(int fd)
 	if (r)
 		errno = save_errno;
 	return (r);
+}
+
+/*
+ * writes back the buffer, and calls func for each file descriptor of a
+ * regular file.  The write-back error is kept to be reported by fsync or
+ * close.
+ */
+static void
+fd_foreach(void (*func)(struct fd_table *))
+{
+	struct fd_table *tab;
+	int fd, size;
+
+	ABT_mutex_lock(fd_mutex);
+	size = fd_table_size;
+	ABT_mutex_unlock(fd_mutex);
+	for (fd = 0; fd < size; ++fd) {
+		tab = get_fd_table(fd);
+		if (tab == NULL)
+			continue;
+		ABT_mutex_lock(tab->mutex);
+		/* it may be closed by another thread */
+		if (tab->path != NULL && !S_ISDIR(tab->mode)) {
+			fd_flush_unlocked(fd);
+			if (func)
+				func(tab);
+		}
+		ABT_mutex_unlock(tab->mutex);
+	}
+}
+
+/*
+ * calls func for each file descriptor of a regular file with fd_mutex
+ * locked, which keeps tab->shared from being changed by open and close in
+ * other threads.
+ */
+static void
+fd_foreach_locked(void (*func)(struct fd_table *))
+{
+	struct fd_table *tab;
+	int fd;
+
+	for (fd = 0; fd < fd_table_size; ++fd) {
+		tab = fd_table[fd];
+		if (tab->path != NULL && !S_ISDIR(tab->mode))
+			func(tab);
+	}
+}
+
+static void
+fd_shared_ref(struct fd_table *tab)
+{
+	if (tab->shared)
+		__atomic_add_fetch(&tab->shared->ref, 1, __ATOMIC_ACQ_REL);
+}
+
+static void
+fd_shared_unref(struct fd_table *tab)
+{
+	if (tab->shared)
+		__atomic_sub_fetch(&tab->shared->ref, 1, __ATOMIC_ACQ_REL);
+}
+
+static void
+fd_shared_detach(struct fd_table *tab)
+{
+	if (tab->shared == NULL)
+		return;
+	tab->pos = __atomic_load_n(&tab->shared->pos, __ATOMIC_RELAXED);
+	fd_shared_release(tab);
+}
+
+/*
+ * should be called just before fork.  The buffers are written back not to be
+ * written twice by the parent and the child, and the file positions are
+ * shared by the child.  Open and close in other threads are blocked until
+ * chfs_fork_parent(), chfs_fork_child() or chfs_fork_cancel() is called not
+ * to change the file descriptors during fork.  The child needs to call
+ * chfs_init_margo() and chfs_fork_child().
+ */
+void
+chfs_fork_prepare(void)
+{
+	if (!initialized)
+		return;
+	fd_foreach(NULL);
+	ABT_mutex_lock(fd_mutex);
+	fd_foreach_locked(fd_shared_ref);
+}
+
+/* should be called by the parent after fork */
+void
+chfs_fork_parent(void)
+{
+	if (!initialized)
+		return;
+	ABT_mutex_unlock(fd_mutex);
+}
+
+/*
+ * should be called by the child after fork.  fd_mutex is created again
+ * since it may have waiters in the parent.
+ */
+void
+chfs_fork_child(void)
+{
+	if (!initialized)
+		return;
+	ABT_mutex_create(&fd_mutex);
+}
+
+/* should be called by the parent when fork fails */
+void
+chfs_fork_cancel(void)
+{
+	if (!initialized)
+		return;
+	fd_foreach_locked(fd_shared_unref);
+	ABT_mutex_unlock(fd_mutex);
+}
+
+/*
+ * should be called just before exec, and exit without close.  The buffers are
+ * written back, and the file positions are not shared any more since the
+ * file descriptors are not inherited.  If exec fails, the file positions are
+ * private.
+ */
+void
+chfs_exec_prepare(void)
+{
+	if (!initialized)
+		return;
+	fd_foreach(NULL);
+	ABT_mutex_lock(fd_mutex);
+	fd_foreach_locked(fd_shared_detach);
+	ABT_mutex_unlock(fd_mutex);
 }
 
 static char *
