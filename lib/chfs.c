@@ -250,10 +250,13 @@ chfs_initialized()
  * read-only, so that the access fails by EBADF as if it is closed.
  */
 static int stdio_reserved;
+static dev_t stdio_dev;
+static ino_t stdio_ino;
 
 static void
 stdio_reserve(void)
 {
+	struct stat sb;
 	int fd, nfd;
 
 	for (fd = 0; fd <= 2; ++fd) {
@@ -263,13 +266,36 @@ stdio_reserve(void)
 			O_CLOEXEC);
 		if (nfd == -1)
 			break;
-		if (nfd != fd) {
+		if (nfd != fd || fstat(nfd, &sb) == -1) {
 			/* should not happen since nfd is the lowest */
 			close(nfd);
 			break;
 		}
+		stdio_dev = sb.st_dev;
+		stdio_ino = sb.st_ino;
 		stdio_reserved |= 1 << fd;
 	}
+}
+
+/* the reserved one may be replaced by the application, e.g., by dup2 */
+static int
+stdio_is_reserved(int fd)
+{
+	struct stat sb;
+	int flags;
+
+	if (!(stdio_reserved & (1 << fd)))
+		return (0);
+	if (fstat(fd, &sb) == -1 || sb.st_dev != stdio_dev ||
+		sb.st_ino != stdio_ino)
+		return (0);
+	flags = fcntl(fd, F_GETFL);
+	if (flags == -1 || (flags & O_ACCMODE) != (fd == 0 ? O_WRONLY :
+		O_RDONLY))
+		return (0);
+	/* dup2 clears FD_CLOEXEC */
+	flags = fcntl(fd, F_GETFD);
+	return (flags != -1 && (flags & FD_CLOEXEC));
 }
 
 static void
@@ -278,7 +304,7 @@ stdio_release(void)
 	int fd;
 
 	for (fd = 0; fd <= 2; ++fd)
-		if (stdio_reserved & (1 << fd))
+		if (stdio_is_reserved(fd))
 			close(fd);
 	stdio_reserved = 0;
 }
