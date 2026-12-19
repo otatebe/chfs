@@ -43,14 +43,19 @@ static int initialized = 0;
  * The shared memory is a memfd so that it is also shared by a new program
  * after exec.  The file descriptor of the memfd is passed by
  * chfs_exec_shared_fd() and chfs_exec_set_shared_fd(), and the state of a
- * file descriptor by chfs_fd_export() and chfs_fd_import().  An exported
- * file descriptor keeps the reference of the slot, which is taken over by the
- * new program.
+ * file descriptor by chfs_fd_export() and chfs_fd_import().  The process
+ * releases the slots before exec, and the new program attaches to the slot
+ * again if it is still used by others.  Otherwise, the file position is
+ * copied.  This does not leak the slot when the new program does not attach
+ * to it, for example, when it is not hooked.  The generation number of the
+ * slot detects the slot that is released and reused by another file.
  */
 static struct fd_shared {
-	long ref;
+	unsigned long ref;	/* generation << 32 | reference count */
 	off_t pos;
 } *fd_shared;
+#define FD_SHARED_COUNT(r)	((r) & 0xffffffffUL)
+#define FD_SHARED_GEN(r)	((unsigned int)((r) >> 32))
 #ifndef FD_SHARED_NUM
 #define FD_SHARED_NUM	4096
 #endif
@@ -70,7 +75,8 @@ static struct fd_table {
 	int chunk_size;
 	off_t pos;	/* private file position, or of a directory */
 	struct fd_shared *shared;	/* NULL if the position is private */
-	int exported;	/* the slot is taken over by a new program */
+	unsigned int gen;		/* generation of the slot */
+	struct fd_shared *detached;	/* slot released before exec */
 	char *buf;
 	int buf_size;
 	off_t buf_off, buf_pos;
@@ -210,17 +216,21 @@ fd_table_init()
 }
 
 static struct fd_shared *
-fd_shared_alloc(void)
+fd_shared_alloc(unsigned int *genp)
 {
-	long zero;
+	unsigned long r;
 	int i;
 
 	if (fd_shared == NULL)
 		return (NULL);
 	for (i = 0; i < FD_SHARED_NUM; ++i) {
-		zero = 0;
-		if (__atomic_compare_exchange_n(&fd_shared[i].ref, &zero, 1, 0,
-			__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		r = __atomic_load_n(&fd_shared[i].ref, __ATOMIC_RELAXED);
+		if (FD_SHARED_COUNT(r) != 0)
+			continue;
+		*genp = FD_SHARED_GEN(r) + 1;
+		if (__atomic_compare_exchange_n(&fd_shared[i].ref, &r,
+			((unsigned long)*genp << 32) | 1, 0, __ATOMIC_ACQ_REL,
+			__ATOMIC_RELAXED)) {
 			__atomic_store_n(&fd_shared[i].pos, 0,
 				__ATOMIC_RELAXED);
 			return (&fd_shared[i]);
@@ -229,6 +239,20 @@ fd_shared_alloc(void)
 	log_notice("fd_shared_alloc: no slot, the file position is not "
 		"shared after fork");
 	return (NULL);
+}
+
+/* increments the reference count if the slot is in use by the generation */
+static int
+fd_shared_attach(struct fd_shared *shared, unsigned int gen)
+{
+	unsigned long r = __atomic_load_n(&shared->ref, __ATOMIC_RELAXED);
+
+	do {
+		if (FD_SHARED_COUNT(r) == 0 || FD_SHARED_GEN(r) != gen)
+			return (-1);
+	} while (!__atomic_compare_exchange_n(&shared->ref, &r, r + 1, 0,
+		__ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+	return (0);
 }
 
 static void
@@ -243,6 +267,7 @@ fd_shared_release(struct fd_table *tab)
 static void
 fd_table_term()
 {
+	struct stat sb;
 	int i;
 
 	for (i = 0; i < fd_table_size; ++i) {
@@ -263,7 +288,9 @@ fd_table_term()
 	if (fd_shared != NULL)
 		munmap(fd_shared, FD_SHARED_SIZE);
 	fd_shared = NULL;
-	if (fd_shared_fd >= 0)
+	/* it may be closed and reused by the application */
+	if (fd_shared_fd >= 0 && fstat(fd_shared_fd, &sb) == 0 &&
+		sb.st_dev == fd_shared_dev && sb.st_ino == fd_shared_ino)
 		close(fd_shared_fd);
 	fd_shared_fd = -1;
 	fd_shared_from_exec = 0;
@@ -621,8 +648,8 @@ create_fd_unlocked(const char *path, uint32_t mode, int chunk_size)
 	tab->cache_flags = FLAGS_FROM_MODE(mode);
 	tab->chunk_size = chunk_size;
 	tab->pos = 0;
-	tab->shared = S_ISDIR(tab->mode) ? NULL : fd_shared_alloc();
-	tab->exported = 0;
+	tab->shared = S_ISDIR(tab->mode) ? NULL : fd_shared_alloc(&tab->gen);
+	tab->detached = NULL;
 	tab->buf_pos = 0;
 	tab->buf_dirty = 0;
 	tab->buf_err = 0;
@@ -644,6 +671,7 @@ static void
 clear_fd_table(struct fd_table *tab)
 {
 	fd_shared_release(tab);
+	tab->detached = NULL;
 	free(tab->path);
 	tab->path = NULL;
 	free(tab->buf);
@@ -1467,15 +1495,22 @@ fd_shared_unref(struct fd_table *tab)
 static void
 fd_shared_detach(struct fd_table *tab)
 {
-	if (tab->exported) {
-		/* the slot is taken over by the new program */
-		tab->exported = 0;
-		return;
-	}
 	if (tab->shared == NULL)
 		return;
 	tab->pos = __atomic_load_n(&tab->shared->pos, __ATOMIC_RELAXED);
+	tab->detached = tab->shared;
 	fd_shared_release(tab);
+}
+
+static void
+fd_shared_reattach(struct fd_table *tab)
+{
+	if (tab->detached == NULL)
+		return;
+	if (tab->shared == NULL && fd_shared_attach(tab->detached, tab->gen)
+		== 0)
+		tab->shared = tab->detached;
+	tab->detached = NULL;
 }
 
 /*
@@ -1529,10 +1564,9 @@ chfs_fork_cancel(void)
 
 /*
  * should be called just before exec, and exit without close.  The buffers are
- * written back, and the file positions are not shared any more except
- * exported ones by chfs_fd_export() since the file descriptors are not
- * inherited.  If exec fails, the file positions are private except exported
- * ones.
+ * written back, and the slots of the file positions are released.  A new
+ * program attaches to the slot again by chfs_fd_import() if it is still used
+ * by others.  If exec fails, chfs_exec_cancel() should be called.
  */
 void
 chfs_exec_prepare(void)
@@ -1542,6 +1576,21 @@ chfs_exec_prepare(void)
 	fd_foreach(NULL);
 	ABT_mutex_lock(fd_mutex);
 	fd_foreach_locked(fd_shared_detach);
+	ABT_mutex_unlock(fd_mutex);
+}
+
+/*
+ * should be called when exec fails.  The file positions are shared again if
+ * the slots are still used by others.  Otherwise, they are private, which
+ * are shared again by the next fork.
+ */
+void
+chfs_exec_cancel(void)
+{
+	if (!initialized)
+		return;
+	ABT_mutex_lock(fd_mutex);
+	fd_foreach_locked(fd_shared_reattach);
 	ABT_mutex_unlock(fd_mutex);
 }
 
@@ -1584,6 +1633,7 @@ chfs_fd_export(int fd, int share)
 	struct fd_table *tab = get_fd_table(fd);
 	char *s;
 	int slot = -1, r;
+	unsigned int gen = 0;
 	off_t pos;
 
 	if (tab == NULL)
@@ -1595,15 +1645,15 @@ chfs_fd_export(int fd, int share)
 	ABT_mutex_lock(tab->mutex);
 	if (tab->shared) {
 		pos = __atomic_load_n(&tab->shared->pos, __ATOMIC_RELAXED);
-		if (share)
+		if (share) {
 			slot = tab->shared - fd_shared;
+			gen = tab->gen;
+		}
 	} else
 		pos = tab->pos;
-	r = asprintf(&s, "%d %u %d %lld %s", slot,
+	r = asprintf(&s, "%d %u %u %d %lld %s", slot, gen,
 		MODE_FLAGS(tab->mode, tab->cache_flags), tab->chunk_size,
 		(long long)pos, tab->path);
-	if (r != -1 && slot >= 0)
-		tab->exported = 1;
 	ABT_mutex_unlock(tab->mutex);
 	if (r == -1) {
 		errno = ENOMEM;
@@ -1617,30 +1667,45 @@ int
 chfs_fd_import(const char *s)
 {
 	struct fd_table *tab;
-	unsigned int mode;
+	unsigned int mode, gen;
 	long long pos;
-	int slot, chunk_size, n = 0, fd;
+	int slot, chunk_size, n = 0, fd, attached = 0;
+	const char *path;
 
-	if (sscanf(s, "%d %u %d %lld %n", &slot, &mode, &chunk_size, &pos,
-		&n) != 4 || n == 0 || s[n] == '\0' || pos < 0) {
+	if (!initialized) {
 		errno = EINVAL;
 		return (-1);
 	}
-	fd = create_fd(&s[n], mode, chunk_size);
-	if (fd < 0)
+	/* no space before %n not to skip the spaces of the path */
+	if (sscanf(s, "%d %u %u %d %lld%n", &slot, &gen, &mode, &chunk_size,
+		&pos, &n) != 5 || n == 0 || s[n] != ' ' || s[n + 1] == '\0' ||
+		pos < 0 || chunk_size <= 0 || !S_ISREG(MODE_MASK(mode))) {
+		errno = EINVAL;
 		return (-1);
-	tab = get_fd_table(fd);
-	ABT_mutex_lock(tab->mutex);
-	if (slot >= 0 && slot < FD_SHARED_NUM && fd_shared_from_exec) {
-		/* take over the reference of the slot */
+	}
+	path = &s[n + 1];
+	ABT_mutex_lock(fd_mutex);
+	fd = create_fd_unlocked(path, mode, chunk_size);
+	if (fd < 0) {
+		ABT_mutex_unlock(fd_mutex);
+		errno = ENOMEM;
+		return (-1);
+	}
+	tab = fd_table[fd];
+	if (slot >= 0 && slot < FD_SHARED_NUM && fd_shared_from_exec &&
+		fd_shared_attach(&fd_shared[slot], gen) == 0) {
+		/* the slot is still used by others */
 		fd_shared_release(tab);
 		tab->shared = &fd_shared[slot];
+		tab->gen = gen;
+		attached = 1;
 	} else if (tab->shared)
 		__atomic_store_n(&tab->shared->pos, pos, __ATOMIC_RELAXED);
 	else
 		tab->pos = pos;
-	ABT_mutex_unlock(tab->mutex);
-	log_info("chfs_fd_import: path=%s fd=%d slot=%d", &s[n], fd, slot);
+	ABT_mutex_unlock(fd_mutex);
+	log_info("chfs_fd_import: path=%s fd=%d slot=%d%s", path, fd, slot,
+		attached ? " attached" : "");
 	return (fd);
 }
 

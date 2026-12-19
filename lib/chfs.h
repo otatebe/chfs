@@ -7,6 +7,7 @@ void chfs_fork_parent(void);
 void chfs_fork_child(void);
 void chfs_fork_cancel(void);
 void chfs_exec_prepare(void);
+void chfs_exec_cancel(void);
 int chfs_exec_shared_fd(void);
 void chfs_exec_set_shared_fd(int fd);
 char *chfs_fd_export(int fd, int share);
