@@ -240,6 +240,75 @@ chfs_initialized()
 	return (initialized);
 }
 
+/*
+ * When the standard input, output or error is closed, for example after exec
+ * from a process whose standard output is redirected to a file of CHFS by
+ * CHFS-zpoline, it would be used by a file descriptor of Mercury such as a
+ * socket.  Then, the output to it would be sent to the socket.  To avoid
+ * this, closed ones are opened to /dev/null until chfs_term().  The standard
+ * input is opened write-only, and the standard output and error are opened
+ * read-only, so that the access fails by EBADF as if it is closed.
+ */
+static int stdio_reserved;
+static dev_t stdio_dev;
+static ino_t stdio_ino;
+
+static void
+stdio_reserve(void)
+{
+	struct stat sb;
+	int fd, nfd;
+
+	for (fd = 0; fd <= 2; ++fd) {
+		if (fcntl(fd, F_GETFD) != -1 || errno != EBADF)
+			continue;
+		nfd = open("/dev/null", (fd == 0 ? O_WRONLY : O_RDONLY) |
+			O_CLOEXEC);
+		if (nfd == -1)
+			break;
+		if (nfd != fd || fstat(nfd, &sb) == -1) {
+			/* should not happen since nfd is the lowest */
+			close(nfd);
+			break;
+		}
+		stdio_dev = sb.st_dev;
+		stdio_ino = sb.st_ino;
+		stdio_reserved |= 1 << fd;
+	}
+}
+
+/* the reserved one may be replaced by the application, e.g., by dup2 */
+static int
+stdio_is_reserved(int fd)
+{
+	struct stat sb;
+	int flags;
+
+	if (!(stdio_reserved & (1 << fd)))
+		return (0);
+	if (fstat(fd, &sb) == -1 || sb.st_dev != stdio_dev ||
+		sb.st_ino != stdio_ino)
+		return (0);
+	flags = fcntl(fd, F_GETFL);
+	if (flags == -1 || (flags & O_ACCMODE) != (fd == 0 ? O_WRONLY :
+		O_RDONLY))
+		return (0);
+	/* dup2 clears FD_CLOEXEC */
+	flags = fcntl(fd, F_GETFD);
+	return (flags != -1 && (flags & FD_CLOEXEC));
+}
+
+static void
+stdio_release(void)
+{
+	int fd;
+
+	for (fd = 0; fd <= 2; ++fd)
+		if (stdio_is_reserved(fd))
+			close(fd);
+	stdio_reserved = 0;
+}
+
 int
 chfs_init(const char *server)
 {
@@ -332,6 +401,7 @@ chfs_init(const char *server)
 	if (server == NULL)
 		log_fatal("chfs_init: no protocol");
 
+	stdio_reserve();
 	mid = client_margo_init(server, proto);
 	free(proto);
 	if (mid == MARGO_INSTANCE_NULL)
@@ -403,6 +473,7 @@ chfs_init_margo()
 	if (server == NULL)
 		log_fatal("%s: no protocol", diag);
 
+	stdio_reserve();
 	mid = client_margo_init(server, proto);
 	free(proto);
 	if (mid == MARGO_INSTANCE_NULL)
@@ -424,6 +495,7 @@ chfs_term_without_sync()
 	fs_client_term();
 
 	initialized = 0;
+	stdio_release();
 
 	log_info("chfs_term");
 	return (0);
