@@ -607,7 +607,7 @@ clear_fd_unlocked(int fd)
 
 static struct fd_table *get_fd_table(int fd);
 
-/* tab->mutex is locked not to be cleared during fd_foreach() */
+/* tab->mutex is locked not to be cleared during fd_foreach() and fork */
 static int
 clear_fd(int fd)
 {
@@ -1406,20 +1406,56 @@ fd_shared_detach(struct fd_table *tab)
 }
 
 /*
+ * locks every file descriptor in order of the file descriptor, and writes
+ * back the buffer.  fd_mutex is also locked at last.  The file descriptors
+ * opened by other threads meanwhile are also locked.
+ */
+static void
+fd_lock_all(void)
+{
+	struct fd_table *tab;
+	int fd = 0;
+
+	ABT_mutex_lock(fd_mutex);
+	while (fd < fd_table_size) {
+		tab = fd_table[fd];
+		ABT_mutex_unlock(fd_mutex);
+		ABT_mutex_lock(tab->mutex);
+		/* fd_flush_unlocked() locks fd_mutex */
+		if (tab->path != NULL && !S_ISDIR(tab->mode))
+			fd_flush_unlocked(fd);
+		++fd;
+		ABT_mutex_lock(fd_mutex);
+	}
+}
+
+static void
+fd_unlock_all(void)
+{
+	int fd;
+
+	for (fd = 0; fd < fd_table_size; ++fd)
+		ABT_mutex_unlock(fd_table[fd]->mutex);
+	ABT_mutex_unlock(fd_mutex);
+}
+
+/*
  * should be called just before fork.  The buffers are written back not to be
  * written twice by the parent and the child, and the file positions are
- * shared by the child.  Open and close in other threads are blocked until
- * chfs_fork_parent(), chfs_fork_child() or chfs_fork_cancel() is called not
- * to change the file descriptors during fork.  The child needs to call
- * chfs_init_margo() and chfs_fork_child().
+ * shared by the child.  Every file descriptor and fd_mutex are kept locked
+ * until chfs_fork_parent(), chfs_fork_child() or chfs_fork_cancel() is
+ * called, so that other threads neither change the file descriptors nor
+ * write to the buffers during fork, and the child does not inherit the locks
+ * held by other threads.  Accesses to the file descriptors in other threads
+ * are blocked meanwhile.  The child needs to call chfs_fork_child() and
+ * then chfs_init_margo().
  */
 void
 chfs_fork_prepare(void)
 {
 	if (!initialized)
 		return;
-	fd_foreach(NULL);
-	ABT_mutex_lock(fd_mutex);
+	fd_lock_all();
 	fd_foreach_locked(fd_shared_ref);
 }
 
@@ -1429,18 +1465,22 @@ chfs_fork_parent(void)
 {
 	if (!initialized)
 		return;
-	ABT_mutex_unlock(fd_mutex);
+	fd_unlock_all();
 }
 
 /*
- * should be called by the child after fork.  fd_mutex is created again
- * since it may have waiters in the parent.
+ * should be called by the child after fork.  The locks are created again
+ * since they may have waiters in the parent.
  */
 void
 chfs_fork_child(void)
 {
+	int fd;
+
 	if (!initialized)
 		return;
+	for (fd = 0; fd < fd_table_size; ++fd)
+		ABT_mutex_create(&fd_table[fd]->mutex);
 	ABT_mutex_create(&fd_mutex);
 }
 
@@ -1451,7 +1491,7 @@ chfs_fork_cancel(void)
 	if (!initialized)
 		return;
 	fd_foreach_locked(fd_shared_unref);
-	ABT_mutex_unlock(fd_mutex);
+	fd_unlock_all();
 }
 
 /*
