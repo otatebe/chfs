@@ -703,7 +703,7 @@ clear_fd_unlocked(int fd)
 
 static struct fd_table *get_fd_table(int fd);
 
-/* tab->mutex is locked not to be cleared during fd_foreach() and fork */
+/* tab->mutex is locked not to be cleared during fd_lock_all() */
 static int
 clear_fd(int fd)
 {
@@ -784,7 +784,7 @@ fd_pos_fetch_and_add(int fd, off_t size)
 	if (tab == NULL)
 		return (-1); /* EBADF */
 	ABT_mutex_lock(tab->mutex);
-	/* tab->shared may be released by close in another thread */
+	/* tab->shared is changed with tab->mutex locked */
 	shared = tab->shared;
 	if (shared) {
 		/* the position may be updated by other processes */
@@ -1432,38 +1432,9 @@ chfs_close(int fd)
 }
 
 /*
- * writes back the buffer, and calls func for each file descriptor of a
- * regular file.  The write-back error is kept to be reported by fsync or
- * close.
- */
-static void
-fd_foreach(void (*func)(struct fd_table *))
-{
-	struct fd_table *tab;
-	int fd, size;
-
-	ABT_mutex_lock(fd_mutex);
-	size = fd_table_size;
-	ABT_mutex_unlock(fd_mutex);
-	for (fd = 0; fd < size; ++fd) {
-		tab = get_fd_table(fd);
-		if (tab == NULL)
-			continue;
-		ABT_mutex_lock(tab->mutex);
-		/* it may be closed by another thread */
-		if (tab->path != NULL && !S_ISDIR(tab->mode)) {
-			fd_flush_unlocked(fd);
-			if (func)
-				func(tab);
-		}
-		ABT_mutex_unlock(tab->mutex);
-	}
-}
-
-/*
- * calls func for each file descriptor of a regular file with fd_mutex
- * locked, which keeps tab->shared from being changed by open and close in
- * other threads.
+ * calls func for each file descriptor of a regular file.  It should be
+ * called after fd_lock_all(), which keeps the file descriptors from being
+ * opened, closed and accessed by other threads.
  */
 static void
 fd_foreach_locked(void (*func)(struct fd_table *))
@@ -1613,10 +1584,10 @@ chfs_exec_prepare(void)
 {
 	if (!initialized)
 		return;
-	fd_foreach(NULL);
-	ABT_mutex_lock(fd_mutex);
+	/* other threads may update the file position meanwhile */
+	fd_lock_all();
 	fd_foreach_locked(fd_shared_detach);
-	ABT_mutex_unlock(fd_mutex);
+	fd_unlock_all();
 }
 
 /*
@@ -1629,9 +1600,9 @@ chfs_exec_cancel(void)
 {
 	if (!initialized)
 		return;
-	ABT_mutex_lock(fd_mutex);
+	fd_lock_all();
 	fd_foreach_locked(fd_shared_reattach);
-	ABT_mutex_unlock(fd_mutex);
+	fd_unlock_all();
 }
 
 /*
