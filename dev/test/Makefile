@@ -11,7 +11,7 @@ flush_error: flush_error.c
 	cc -O -Wall flush_error.c -o flush_error $(CFLAGS) $(LIBS)
 
 flush_race: flush_race.c
-	cc -O -Wall flush_race.c -o flush_race $(CFLAGS) $(LIBS)
+	cc -O -Wall -pthread -I../../lib flush_race.c -o flush_race $(CFLAGS) $(LIBS)
 
 clean:;
 	rm -f test flush_error flush_race
