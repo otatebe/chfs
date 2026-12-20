@@ -795,6 +795,7 @@ int
 fs_inode_flush(void *key, size_t key_size)
 {
 	int index, keylen, r = KV_SUCCESS, src_fd, flags, dirty_flush;
+	int flushed = 0;
 	unsigned long write_count;
 	size_t chunk_size;
 	int16_t cache_flags;
@@ -872,6 +873,7 @@ regular_file:
 	if (!(cache_flags & CHFS_FS_CACHE))
 		flags |= O_CREAT;
 
+	flushed = 1;
 	r = pread(src_fd, buf, sb.st_size - msize, msize);
 	if (r == -1)
 		r = fs_err(-errno, diag);
@@ -887,8 +889,10 @@ close_src_fd:
 	close(src_fd);
 free_dst:
 	free(dst);
-	dirty_flush = kv_lock_flush(key, key_size, diag, 0, 0, write_count);
-	if (r == KV_SUCCESS && S_ISREG(sb.st_mode)) {
+	/* a dirty regular file is written to the backend */
+	if (flushed && r == KV_SUCCESS) {
+		dirty_flush = kv_lock_flush(key, key_size, diag, 0, 0,
+			write_count);
 		if (dirty_flush) {
 			/*
 			 * the chunk was written during the flush.  It is
@@ -902,8 +906,8 @@ free_dst:
 			    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
 			r = fs_err(r, diag);
 		}
+		kv_unlock_flush(key, key_size);
 	}
-	kv_unlock_flush(key, key_size);
 	kv_flush_end(key, key_size);
 free_p:
 	if (r == KV_ERR_NO_ENTRY || r == KV_SUCCESS)
