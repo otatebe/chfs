@@ -14,6 +14,15 @@ static struct env {
 
 DECLARE_MARGO_RPC_HANDLER(node_list)
 
+/* called before using mid, which may initialize margo, see chfs.c */
+static int (*init_hook)(void);
+
+void
+ring_list_rpc_set_init_hook(int (*hook)(void))
+{
+	init_hook = hook;
+}
+
 static hg_return_t
 create_rpc_handle(const char *server, hg_id_t rpc_id, hg_handle_t *h,
 	const char *diag)
@@ -21,6 +30,8 @@ create_rpc_handle(const char *server, hg_id_t rpc_id, hg_handle_t *h,
 	hg_addr_t addr;
 	hg_return_t ret;
 
+	if (init_hook && init_hook())
+		return (HG_OTHER_ERROR);
 	ret = margo_addr_lookup(env.mid, server, &addr);
 	if (ret != HG_SUCCESS) {
 		log_error("%s (lookup): %s", diag, HG_Error_to_string(ret));

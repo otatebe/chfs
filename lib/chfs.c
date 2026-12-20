@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <pthread.h>
 #include <margo.h>
 #include "config.h"
 #include "ring_types.h"
@@ -330,6 +331,27 @@ client_margo_init(const char *server, const char *proto)
 
 static time_t node_list_cache_time;
 
+/*
+ * margo of the child of fork is initialized by chfs_init_margo(), or at the
+ * first RPC when it is not called or deferred, see margo_init_hook().
+ */
+static int margo_pending = 0;
+static pthread_mutex_t margo_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+set_client_addr(margo_instance_id mid)
+{
+	hg_addr_t client_addr;
+	size_t client_size = sizeof(chfs_client);
+
+	margo_addr_self(mid, &client_addr);
+	margo_addr_to_string(mid, chfs_client, &client_size, client_addr);
+	margo_addr_free(mid, client_addr);
+	ring_list_set_client(chfs_client);
+}
+
+static int margo_init_hook(void);
+
 static int
 parse_servers(char *arg, char ***servers)
 {
@@ -401,8 +423,6 @@ int
 chfs_init(const char *server)
 {
 	margo_instance_id mid;
-	size_t client_size = sizeof(chfs_client);
-	hg_addr_t client_addr;
 	char *size, *enable, *rdma_thresh, *timeout, *proto, *bpath;
 	char *log_priority;
 	int max_log_level, g;
@@ -496,12 +516,9 @@ chfs_init(const char *server)
 	ring_list_init(NULL, NULL);
 	ring_list_rpc_init(mid, chfs_rpc_timeout_msec);
 	fs_client_init(mid, chfs_rpc_timeout_msec);
-
-	margo_addr_self(mid, &client_addr);
-	margo_addr_to_string(mid, chfs_client, &client_size, client_addr);
-	margo_addr_free(mid, client_addr);
-
-	ring_list_set_client(chfs_client);
+	ring_list_rpc_set_init_hook(margo_init_hook);
+	fs_client_set_init_hook(margo_init_hook);
+	set_client_addr(mid);
 	fd_table_init();
 	chfs_uid = getuid();
 	chfs_gid = getgid();
@@ -538,12 +555,24 @@ chfs_init(const char *server)
 	return (0);
 }
 
-int
-chfs_init_margo()
+/*
+ * initializes margo in the child of fork.  margo uses the execution stream
+ * (ES) of Argobots of the calling thread as the primary one, since Argobots
+ * is initialized in the parent.  The thread that called chfs_init() is an
+ * ES, but other threads are not, and the threads of the parent are not
+ * running in the child.  When the calling thread is not an ES, it fails
+ * with -1, and margo is not initialized.  margo_mutex should be locked.
+ */
+static int
+margo_init_child_unlocked(void)
 {
 	margo_instance_id mid;
+	ABT_xstream xstream;
 	char *server, *proto;
 	static const char diag[] = "chfs_init_margo";
+
+	if (ABT_self_get_xstream(&xstream) != ABT_SUCCESS)
+		return (-1);
 
 	server = get_server(0);
 	if (IS_NULL_STRING(server))
@@ -566,17 +595,66 @@ chfs_init_margo()
 		log_fatal("%s: margo_init failed, abort", diag);
 	ring_list_rpc_init(mid, chfs_rpc_timeout_msec);
 	fs_client_init(mid, chfs_rpc_timeout_msec);
+	/* the address of the parent is inherited */
+	set_client_addr(mid);
+	/* RPCs below do not initialize margo again */
+	__atomic_store_n(&margo_pending, 0, __ATOMIC_RELEASE);
 
 	if (ring_list_does_lookup_direct())
 		chfs_sync(); /* set up all connections */
 
 	return (0);
 }
+
+/*
+ * initializes margo when it is pending, before an RPC.  It fails with -1
+ * when margo cannot be initialized by this thread.
+ */
+static int
+margo_init_hook(void)
+{
+	static int logged = 0;
+	int r = 0;
+
+	if (__atomic_load_n(&margo_pending, __ATOMIC_ACQUIRE) == 0)
+		return (0);
+	pthread_mutex_lock(&margo_mutex);
+	if (margo_pending && margo_init_child_unlocked() == -1) {
+		if (!logged)
+			log_error("chfs_init_margo: CHFS cannot be accessed "
+				"in the child of fork by a thread that is not "
+				"an execution stream of Argobots, e.g., other "
+				"than the one that called chfs_init()");
+		logged = 1;
+		r = -1;
+	}
+	pthread_mutex_unlock(&margo_mutex);
+	return (r);
+}
+
+/*
+ * should be called by the child after fork.  When the thread that forked is
+ * not the one that called chfs_init(), the initialization is deferred to
+ * the first RPC, so that the child can call exec without accessing CHFS.
+ */
+int
+chfs_init_margo()
+{
+	pthread_mutex_lock(&margo_mutex);
+	margo_pending = 1;
+	if (margo_init_child_unlocked() == -1)
+		log_info("chfs_init_margo: deferred to the first RPC");
+	pthread_mutex_unlock(&margo_mutex);
+	return (0);
+}
+
 int
 chfs_term_without_sync()
 {
 	fd_table_term();
-	fs_client_term();
+	/* margo of the parent is not running in the child */
+	if (!margo_pending)
+		fs_client_term();
 	ring_list_term();
 
 	initialized = 0;
@@ -588,7 +666,9 @@ chfs_term_without_sync()
 int
 chfs_term()
 {
-	chfs_sync();
+	/* nothing is written when margo is pending */
+	if (!margo_pending)
+		chfs_sync();
 	return (chfs_term_without_sync());
 }
 
@@ -1549,7 +1629,8 @@ chfs_fork_parent(void)
 
 /*
  * should be called by the child after fork.  The locks are created again
- * since they may have waiters in the parent.
+ * since they may have waiters in the parent.  margo is initialized at the
+ * first RPC unless chfs_init_margo() is called.
  */
 void
 chfs_fork_child(void)
@@ -1561,6 +1642,8 @@ chfs_fork_child(void)
 	for (fd = 0; fd < fd_table_size; ++fd)
 		ABT_mutex_create(&fd_table[fd]->mutex);
 	ABT_mutex_create(&fd_mutex);
+	pthread_mutex_init(&margo_mutex, NULL);
+	margo_pending = 1;
 }
 
 /* should be called by the parent when fork fails */
