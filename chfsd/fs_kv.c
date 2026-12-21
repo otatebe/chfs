@@ -16,6 +16,7 @@
 #include "log.h"
 #include "fs_kv.h"
 #include "lock.h"
+#include "backend_local.h"
 
 static struct inode *
 create_inode_all(uint32_t uid, uint32_t gid, uint32_t mode, size_t chunk_size,
@@ -180,22 +181,28 @@ fs_inode_update_size(char *key, size_t key_size, size_t size)
 }
 
 static int
-fs_inode_dirty(char *key, size_t key_size, uint16_t flags)
+fs_inode_set_flags(char *key, size_t key_size, uint16_t flags, uint16_t add)
 {
 	size_t ss;
 	int r;
-	static const char diag[] = "fs_inode_dirty";
+	static const char diag[] = "fs_inode_set_flags";
 
-	if (flags & CHFS_FS_DIRTY)
+	if ((flags & add) == add)
 		return (KV_SUCCESS);
 
-	flags |= CHFS_FS_DIRTY;
+	flags |= add;
 	ss = sizeof(flags);
 	r = kv_update(key, key_size, offsetof(struct inode, flags),
 		&flags, &ss);
 	if (r != KV_SUCCESS)
 		log_error("%s: %s: %s", diag, key, kv_err_string(r));
 	return (r);
+}
+
+static int
+fs_inode_dirty(char *key, size_t key_size, uint16_t flags)
+{
+	return (fs_inode_set_flags(key, key_size, flags, CHFS_FS_DIRTY));
 }
 
 int
@@ -260,6 +267,10 @@ fs_inode_read(char *key, size_t key_size, void *buf, size_t *size,
 	return (r);
 }
 
+/*
+ * a flush running concurrently keeps the chunk dirty, and the backend file
+ * is truncated by the next flush
+ */
 int
 fs_inode_truncate(char *key, size_t key_size, off_t len)
 {
@@ -272,7 +283,8 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 	r = kv_pget(key, key_size, 0, &inode, &s);
 	if (r != KV_SUCCESS) {
 		kv_unlock(key, key_size);
-		log_error("%s: %s: %s", diag, key, kv_err_string(r));
+		if (r != KV_ERR_NO_ENTRY)
+			log_error("%s: %s: %s", diag, key, kv_err_string(r));
 		return (r);
 	}
 	if (inode.chunk_size < len || len < 0) {
@@ -281,17 +293,17 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 		log_error("%s: %s: %s", diag, key, kv_err_string(r));
 		return (r);
 	}
-	if (inode.size != len) {
+	if (inode.size != len)
 		r = fs_inode_update_size(key, key_size, len);
-		if (r == KV_SUCCESS)
-			r = fs_inode_dirty(key, key_size, inode.flags);
-		kv_unlock(key, key_size);
-		if (r != KV_SUCCESS)
-			log_error("%s: %s: %s", diag, key, kv_err_string(r));
-		else
-			fs_inode_flush_enq(key, key_size);
-	} else
-		kv_unlock(key, key_size);
+	/* the backend file is truncated by the flush */
+	if (r == KV_SUCCESS)
+		r = fs_inode_set_flags(key, key_size, inode.flags,
+			CHFS_FS_DIRTY | CHFS_FS_TRUNC);
+	kv_unlock(key, key_size);
+	if (r != KV_SUCCESS)
+		log_error("%s: %s: %s", diag, key, kv_err_string(r));
+	else
+		fs_inode_flush_enq(key, key_size);
 	return (r);
 }
 
@@ -330,6 +342,8 @@ struct flush_cb_arg {
 	char *dst;
 	int index;
 	int flushed;	/* the chunk is dirty and written to the backend */
+	int trunc;	/* the backend file is truncated after the chunk */
+	size_t size, chunk_size;
 	int r;
 };
 
@@ -385,6 +399,10 @@ regular_file:
 
 	r = backend_write(a->dst, flags, mode, value + fs_msize, inode->size,
 		a->index * inode->chunk_size);
+	/* the backend file is truncated after the callback */
+	a->trunc = (inode->flags & CHFS_FS_TRUNC) != 0;
+	a->size = inode->size;
+	a->chunk_size = inode->chunk_size;
 done:
 	a->r = r;
 }
@@ -419,7 +437,8 @@ flush_end(void *key, size_t key_size, const char *dst, int r,
 	}
 	r = kv_pget(key, key_size, 0, &inode, &s);
 	if (r == KV_SUCCESS) {
-		flags = (inode.flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE;
+		flags = (inode.flags & ~(CHFS_FS_DIRTY | CHFS_FS_TRUNC)) |
+			CHFS_FS_CACHE;
 		s = sizeof(flags);
 		r = kv_update(key, key_size, offsetof(struct inode, flags),
 			&flags, &s);
@@ -460,6 +479,7 @@ fs_inode_flush(void *key, size_t key_size)
 		arg->dst = dst;
 		arg->index = index;
 		arg->flushed = 0;
+		arg->trunc = 0;
 		arg->r = KV_SUCCESS;
 		/*
 		 * the lock is not taken in the callback, which may block
@@ -467,6 +487,9 @@ fs_inode_flush(void *key, size_t key_size)
 		 */
 		write_count = kv_lock_flush_start(key, key_size, diag);
 		r = kv_get_cb(key, key_size, flush_cb, arg);
+		if (r == KV_SUCCESS && arg->r == KV_SUCCESS && arg->trunc)
+			arg->r = backend_truncate_local(dst, key, key_size,
+				arg->chunk_size, arg->size);
 		if (r == KV_SUCCESS && arg->flushed)
 			flush_end(key, key_size, dst, arg->r, write_count);
 		kv_flush_end(key, key_size);

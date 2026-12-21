@@ -1033,6 +1033,8 @@ chfs_rpc_inode_stat(void *key, size_t key_size, size_t chunk_size,
 	return (ret);
 }
 
+static void remove_chunks(const char *path, int index);
+
 int
 chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
 	int chunk_size)
@@ -1060,6 +1062,21 @@ chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
 	}
 	ret = chfs_rpc_inode_create(p, strlen(p) + 1, emode, chunk_size, &err);
 	log_info("%s: path=%s fd=%d", diag, p, fd);
+	if (ret == HG_SUCCESS && err == KV_SUCCESS && (flags & O_TRUNC) &&
+		!(flags & CHFS_O_CACHE)) {
+		/*
+		 * chunk 0 is created empty.  The truncate of chunk 0 makes
+		 * chfsd truncate the backend file by the flush
+		 */
+		remove_chunks(p, 1);
+		ret = chfs_rpc_truncate(p, strlen(p) + 1, 0, &err);
+		if (ret != HG_SUCCESS || err != KV_SUCCESS) {
+			free(p);
+			clear_fd(fd);
+			chfs_set_errno(ret, err, diag);
+			return (-1);
+		}
+	}
 	free(p);
 	if (ret == HG_SUCCESS && (err == KV_SUCCESS || err == KV_ERR_NO_SPACE))
 		return (fd);
@@ -2136,6 +2153,37 @@ chfs_access(const char *path, int mode)
 	return (0);
 }
 
+/* caches the chunk not in the cache from the backend by reading it */
+static hg_return_t
+cache_chunk(void *key, size_t key_size, size_t chunk_size, int *errp)
+{
+	char c;
+	size_t s = 1;
+
+	return (chfs_rpc_inode_read(key, key_size, &c, &s, 0, chunk_size,
+		errp));
+}
+
+/* removes chunks from index until a chunk does not exist */
+static void
+remove_chunks(const char *path, int index)
+{
+	size_t psize;
+	void *pi;
+	hg_return_t ret;
+	int err;
+
+	for (;; ++index) {
+		pi = path_index(path, index, &psize);
+		if (pi == NULL)
+			break;
+		ret = chfs_rpc_remove(pi, psize, &err);
+		free(pi);
+		if (ret != HG_SUCCESS || err != KV_SUCCESS)
+			break;
+	}
+}
+
 static int
 chfs_truncate_internal(char *p, off_t len)
 {
@@ -2144,7 +2192,7 @@ chfs_truncate_internal(char *p, off_t len)
 	void *pi;
 	hg_return_t ret;
 	mode_t mode;
-	int err, i;
+	int err;
 	static const char diag[] = "chfs_truncate";
 
 	if (len < 0) {
@@ -2169,21 +2217,34 @@ chfs_truncate_internal(char *p, off_t len)
 	index = len / sb.chunk_size;
 	local_len = len % sb.chunk_size;
 
+	/*
+	 * chfsd truncates the chunk, and the backend file by the flush of
+	 * the chunk.  The chunks after it are removed before, since the
+	 * flush keeps the chunks in the cache, which are written after the
+	 * truncate
+	 */
+	remove_chunks(p, index + 1);
 	pi = path_index(p, index, &psize);
+	if (pi == NULL)
+		return (-1);
 	ret = chfs_rpc_truncate(pi, psize, local_len, &err);
+	if (ret == HG_SUCCESS && err == KV_ERR_NO_ENTRY) {
+		ret = cache_chunk(pi, psize, sb.chunk_size, &err);
+		if (ret == HG_SUCCESS && err == KV_SUCCESS)
+			ret = chfs_rpc_truncate(pi, psize, local_len, &err);
+		else if (ret == HG_SUCCESS && err == KV_ERR_NO_ENTRY)
+			/*
+			 * the chunk is not in the backend either.  It
+			 * succeeds when the backend file exists as before.
+			 * The stat with chunk size 0 looks up only the
+			 * backend file
+			 */
+			ret = chfs_rpc_inode_stat(pi, psize, 0, 0, &sb, &err);
+	}
 	free(pi);
 	if (ret != HG_SUCCESS || err != KV_SUCCESS) {
 		chfs_set_errno(ret, err, diag);
 		return (-1);
-	}
-	for (i = index + 1;; ++i) {
-		pi = path_index(p, i, &psize);
-		if (pi == NULL)
-			break;
-		ret = chfs_rpc_remove(pi, psize, &err);
-		free(pi);
-		if (ret != HG_SUCCESS || err != KV_SUCCESS)
-			break;
 	}
 	log_info("%s: path=%s len=%ld", diag, p, len);
 	return (0);
