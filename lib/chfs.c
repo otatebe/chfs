@@ -219,6 +219,7 @@ fd_table_init()
 static struct fd_shared *
 fd_shared_alloc(unsigned int *genp)
 {
+	static int logged = 0;
 	unsigned long r;
 	int i;
 
@@ -237,8 +238,10 @@ fd_shared_alloc(unsigned int *genp)
 			return (&fd_shared[i]);
 		}
 	}
-	log_notice("fd_shared_alloc: no slot, the file position is not "
-		"shared after fork");
+	/* logged once since it may be logged at every open */
+	if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+		log_notice("fd_shared_alloc: no slot, the file position is "
+			"not shared after fork (logged once)");
 	return (NULL);
 }
 
@@ -1679,8 +1682,9 @@ fd_unlock_all(void)
  * called, so that other threads neither change the file descriptors nor
  * write to the buffers during fork, and the child does not inherit the locks
  * held by other threads.  Accesses to the file descriptors in other threads
- * are blocked meanwhile.  The child needs to call chfs_fork_child() and
- * then chfs_init_margo().
+ * are blocked meanwhile.  The child needs to call chfs_fork_child().  Then,
+ * margo of the child is initialized by chfs_init_margo(), or at the first
+ * RPC when it is not called.
  */
 void
 chfs_fork_prepare(void)
