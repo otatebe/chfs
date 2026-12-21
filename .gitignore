@@ -31,6 +31,7 @@ pkgconfig/chfs.pc
 dev/test/test
 dev/test/flush_error
 dev/test/flush_race
+dev/test/truncate_backend
 
 ## spack
 removed_la_files.txt

@@ -25,6 +25,7 @@
 #include "fs.h"
 #include "file.h"
 #include "backend.h"
+#include "backend_local.h"
 #include "timespec.h"
 #include "lock.h"
 #include "log.h"
@@ -221,18 +222,19 @@ get_metadata(const char *path, size_t *size, int16_t *flags)
 	return (r);
 }
 
+/* sets the cache flags of add, such as CHFS_FS_DIRTY */
 static int
-fs_inode_dirty(int fd, const char *p)
+fs_inode_set_flags(int fd, const char *p, int16_t add)
 {
-	static const char diag[] = "fs_inode_dirty";
+	static const char diag[] = "fs_inode_set_flags";
 	int r;
 
 #ifdef USE_XATTR
 	int16_t flags;
 
 	r = fgetxattr(fd, FS_XATTR_CACHE_FLAGS, &flags, sizeof(flags));
-	if (r > 0 && !(flags & CHFS_FS_DIRTY)) {
-		flags |= CHFS_FS_DIRTY;
+	if (r > 0 && (flags & add) != add) {
+		flags |= add;
 		r = fsetxattr(fd, FS_XATTR_CACHE_FLAGS, &flags, sizeof(flags),
 			0);
 	}
@@ -254,8 +256,8 @@ fs_inode_dirty(int fd, const char *p)
 	} else if (mdata.msize != msize) {
 		log_error("%s: %s: metadata size mismatch", diag, p);
 		r = -EIO;
-	} else if ((mdata.flags & CHFS_FS_DIRTY) == 0) {
-		mdata.flags |= CHFS_FS_DIRTY;
+	} else if ((mdata.flags & add) != add) {
+		mdata.flags |= add;
 		r = pwrite(fd, &mdata, msize, 0);
 		if (r == -1) {
 			r = -errno;
@@ -269,6 +271,12 @@ fs_inode_dirty(int fd, const char *p)
 	}
 #endif
 	return (r);
+}
+
+static int
+fs_inode_dirty(int fd, const char *p)
+{
+	return (fs_inode_set_flags(fd, p, CHFS_FS_DIRTY));
 }
 
 static int
@@ -682,7 +690,9 @@ fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 	else {
 		fd = open(p, O_RDWR, 0);
 		if (fd >= 0) {
-			r = fs_inode_dirty(fd, p);
+			/* the backend file is truncated by the flush */
+			r = fs_inode_set_flags(fd, p,
+				CHFS_FS_DIRTY | CHFS_FS_TRUNC);
 			fs_inode_flush_enq(key, key_size);
 			close(fd);
 		} else
@@ -692,7 +702,10 @@ fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 	return (fs_err(r, diag));
 }
 
-/* a flush running concurrently keeps the chunk dirty */
+/*
+ * a flush running concurrently keeps the chunk dirty, and the backend file
+ * is truncated by the next flush
+ */
 int
 fs_inode_truncate(char *key, size_t key_size, off_t len)
 {
@@ -805,7 +818,7 @@ fs_inode_flush(void *key, size_t key_size)
 	int index, keylen, r = KV_SUCCESS, src_fd, flags, dirty_flush;
 	int flushed = 0;
 	unsigned long write_count;
-	size_t chunk_size;
+	size_t chunk_size, size;
 	int16_t cache_flags;
 	char *dst, *p, *buf, sym_buf[PATH_MAX];
 	struct stat sb;
@@ -893,8 +906,12 @@ regular_file:
 		if (r != sb.st_size - msize)
 			log_info("%s: %s: %d of %ld bytes read", diag, p, r,
 				sb.st_size - msize);
-		r = backend_write(dst, flags, sb.st_mode, buf, r,
+		size = r;
+		r = backend_write(dst, flags, sb.st_mode, buf, size,
 			index * chunk_size);
+		if (r == KV_SUCCESS && (cache_flags & CHFS_FS_TRUNC))
+			r = backend_truncate_local(dst, key, key_size,
+				chunk_size, size);
 	}
 	free(buf);
 close_src_fd:
@@ -913,8 +930,8 @@ free_dst:
 			log_info("%s: %s: dirty flush", diag, p);
 			fs_inode_flush_enq(key, key_size);
 		} else {
-			r = set_metadata(p, chunk_size,
-			    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
+			r = set_metadata(p, chunk_size, (cache_flags &
+			    ~(CHFS_FS_DIRTY | CHFS_FS_TRUNC)) | CHFS_FS_CACHE);
 			r = fs_err(r, diag);
 		}
 		kv_unlock_flush(key, key_size);

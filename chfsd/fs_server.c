@@ -152,6 +152,7 @@ inode_stat(hg_handle_t h)
 	fs_stat_out_t out;
 	char *target;
 	int index;
+	uint32_t flag;
 	static const char diag[] = "inode_stat RPC";
 
 	fs_server_rpc_begin((void *)inode_stat, diag);
@@ -175,10 +176,12 @@ inode_stat(hg_handle_t h)
 			out.err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
-		out.err = fs_inode_stat(in.key.v, in.key.s, in.flag, &sb);
-		if (out.err == KV_ERR_NO_ENTRY) {
+		flag = in.flag & ~CHFS_STAT_NO_BACKEND;
+		out.err = fs_inode_stat(in.key.v, in.key.s, flag, &sb);
+		if (out.err == KV_ERR_NO_ENTRY &&
+			!(in.flag & CHFS_STAT_NO_BACKEND)) {
 			out.err = backend_stat(in.key.v, in.key.s,
-					in.chunk_size, in.flag, &sb);
+					in.chunk_size, flag, &sb);
 			if (out.err == KV_ERR_NO_BACKEND_PATH)
 				out.err = KV_ERR_NO_ENTRY;
 		}
@@ -753,15 +756,14 @@ inode_truncate(hg_handle_t h)
 			err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
+		/*
+		 * a chunk not in the cache is cached from the backend by
+		 * the client, which knows the chunk size
+		 */
 		err = fs_inode_truncate(in.key.v, in.key.s, in.len);
-		if (err == KV_ERR_NO_ENTRY) {
-			err = backend_stat(in.key.v, in.key.s, 0, 0, NULL);
-			if (err == KV_ERR_NO_BACKEND_PATH)
-				err = KV_ERR_NO_ENTRY;
-		}
 	}
 	free(target);
-	if (err != KV_SUCCESS)
+	if (err != KV_SUCCESS && err != KV_ERR_NO_ENTRY)
 		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
 				kv_err_string(err));
 

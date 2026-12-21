@@ -113,6 +113,11 @@ typedef struct {
 
 #define CHFS_FS_CACHE		1
 #define CHFS_FS_DIRTY		2
+/* the backend file is truncated after the chunk by the flush */
+#define CHFS_FS_TRUNC		8
+
+/* flag of inode_stat RPC in addition to 1 for lstat */
+#define CHFS_STAT_NO_BACKEND	2	/* the backend is not looked up */
 
 #define FLAGS_SHIFT		28
 #define MODE_MASK(m)		((m) & ((1 << FLAGS_SHIFT) - 1))

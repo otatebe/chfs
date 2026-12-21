@@ -10,7 +10,8 @@ chfsd_SOURCES = chfsd.c ring.c ring_rpc.c fs_server.c host.c fs_hook.c \
 		backend_local.c flush.c
 if USE_PMEMKV
 chfsd_SOURCES += fs_server_kv.c lock.c fs_kv.c pmemkv.c profile.c
-chkvdump_SOURCES = chkvdump.c lock.c fs_kv.c fs_hook.c flush.c pmemkv.c profile.c
+chkvdump_SOURCES = chkvdump.c lock.c fs_kv.c fs_hook.c flush.c pmemkv.c \
+		profile.c backend_local.c
 else
 chfsd_SOURCES += fs_server_posix.c lock.c fs_posix.c profile.c
 endif

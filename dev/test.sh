@@ -62,6 +62,9 @@ sh ./test-flush-error.sh
 # writes during the flush
 sh ./test-flush-race.sh
 
+# truncate of the backend file
+sh ./test-truncate.sh
+
 # Mercury auto_sm
 sh ./test-auto-sm.sh
 
