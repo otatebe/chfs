@@ -42,14 +42,16 @@ static int initialized = 0;
  * count of every slot in use before fork.
  *
  * The shared memory is a memfd so that it is also shared by a new program
- * after exec.  The file descriptor of the memfd is passed by
- * chfs_exec_shared_fd() and chfs_exec_set_shared_fd(), and the state of a
- * file descriptor by chfs_fd_export() and chfs_fd_import().  The process
- * releases the slots before exec, and the new program attaches to the slot
- * again if it is still used by others.  Otherwise, the file position is
- * copied.  This does not leak the slot when the new program does not attach
- * to it, for example, when it is not hooked.  The generation number of the
- * slot detects the slot that is released and reused by another file.
+ * after exec, or an anonymous shared memory when memfd is not available,
+ * which is not shared after exec.  The file descriptor of the memfd is
+ * passed by chfs_exec_shared_fd() and chfs_exec_set_shared_fd(), and the
+ * state of a file descriptor by chfs_fd_export() and chfs_fd_import().
+ * The process releases the slots before exec, and the new program attaches
+ * to the slot again if it is still used by others.  Otherwise, the file
+ * position is copied.  This does not leak the slot when the new program does
+ * not attach to it, for example, when it is not hooked.  The generation
+ * number of the slot detects the slot that is released and reused by another
+ * file.
  */
 static struct fd_shared {
 	unsigned long ref;	/* generation << 32 | reference count */
@@ -57,6 +59,9 @@ static struct fd_shared {
 } *fd_shared;
 #define FD_SHARED_COUNT(r)	((r) & 0xffffffffUL)
 #define FD_SHARED_GEN(r)	((unsigned int)((r) >> 32))
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS	MAP_ANON
+#endif
 #ifndef FD_SHARED_NUM
 #define FD_SHARED_NUM	4096
 #endif
@@ -184,6 +189,7 @@ fd_shared_init(void)
 			"exec", diag, fd);
 		close(fd);
 	}
+#ifdef HAVE_MEMFD_CREATE
 	fd = memfd_create("chfs_fd_shared", MFD_CLOEXEC);
 	if (fd >= 0) {
 		if (ftruncate(fd, FD_SHARED_SIZE) == 0 &&
@@ -191,8 +197,9 @@ fd_shared_init(void)
 			return;
 		close(fd);
 	}
-	/* the file position is shared after fork, but not after exec */
 	log_notice("%s: memfd: %s", diag, strerror(errno));
+#endif
+	/* the file position is shared after fork, but not after exec */
 	fd_shared = mmap(NULL, FD_SHARED_SIZE, PROT_READ|PROT_WRITE,
 		MAP_SHARED|MAP_ANONYMOUS, -1, 0);
 	if (fd_shared == MAP_FAILED) {

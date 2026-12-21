@@ -144,6 +144,8 @@ AC_TYPE_UINT8_T
 AC_FUNC_MALLOC
 AC_FUNC_REALLOC
 AC_CHECK_FUNCS([memset mkdir rmdir strchr strdup strerror])
+# to share the file position after exec
+AC_CHECK_FUNCS([memfd_create])
 
 AC_CONFIG_FILES([Makefile lib/Makefile chfsd/Makefile client/Makefile client/chfsctl client/mpi/Makefile doc/Makefile pkgconfig/chfs.pc pkgconfig/Makefile])
 AC_OUTPUT
