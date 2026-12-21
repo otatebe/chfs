@@ -400,13 +400,13 @@ flush_end(void *key, size_t key_size, const char *dst, int r,
 	struct inode inode;
 	size_t s = fs_msize;
 	uint16_t flags;
-	static const char diag[] = "flush_cb";
+	static const char diag[] = "flush";
 
 	if (r != KV_SUCCESS) {
 		log_error("%s: %s: %s", diag, dst, kv_err_string(r));
 		return;
 	}
-	if (kv_lock_flush(key, key_size, diag, 0, 0, write_count)) {
+	if (kv_lock_flush(key, key_size, diag, write_count)) {
 		/*
 		 * the chunk was written during the flush.  It is flushed
 		 * again since a write to another key that shares the lock
@@ -465,7 +465,7 @@ fs_inode_flush(void *key, size_t key_size)
 		 * the lock is not taken in the callback, which may block
 		 * updates of the key in pmemkv
 		 */
-		write_count = kv_lock_flush_start(key, key_size, diag, 0, 0);
+		write_count = kv_lock_flush_start(key, key_size, diag);
 		r = kv_get_cb(key, key_size, flush_cb, arg);
 		if (r == KV_SUCCESS && arg->flushed)
 			flush_end(key, key_size, dst, arg->r, write_count);

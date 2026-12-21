@@ -131,7 +131,11 @@ set_metadata(const char *path, size_t size, int16_t flags)
 			0);
 	if (r == -1) {
 		r = -errno;
-		log_error("%s (%s): %s", diag, path, strerror(errno));
+		/* it may be removed during the flush */
+		if (errno == ENOENT)
+			log_info("%s (%s): %s", diag, path, strerror(errno));
+		else
+			log_error("%s (%s): %s", diag, path, strerror(errno));
 	}
 #else
 	struct metadata mdata;
@@ -140,7 +144,11 @@ set_metadata(const char *path, size_t size, int16_t flags)
 	fd = open(path, O_WRONLY, 0);
 	if (fd == -1) {
 		r = -errno;
-		log_error("%s (%s): %s", diag, path, strerror(errno));
+		/* it may be removed during the flush */
+		if (errno == ENOENT)
+			log_info("%s (%s): %s", diag, path, strerror(errno));
+		else
+			log_error("%s (%s): %s", diag, path, strerror(errno));
 		return (r);
 	}
 	mdata.chunk_size = size;
@@ -820,7 +828,7 @@ fs_inode_flush(void *key, size_t key_size)
 		goto free_p;
 	}
 	/* detects writes during the flush, which keep the chunk dirty */
-	write_count = kv_lock_flush_start(key, key_size, diag, 0, 0);
+	write_count = kv_lock_flush_start(key, key_size, diag);
 	if (lstat(p, &sb) == -1) {
 		r = fs_err(-errno, diag);
 		goto free_dst;
@@ -877,22 +885,25 @@ regular_file:
 	r = pread(src_fd, buf, sb.st_size - msize, msize);
 	if (r == -1)
 		r = fs_err(-errno, diag);
-	else if (r != sb.st_size - msize) {
-		log_error("%s: %d of %ld bytes read", diag, r,
-			sb.st_size - msize);
-		r = KV_ERR_PARTIAL_READ;
-	} else
+	else {
+		/*
+		 * the chunk may be truncated after lstat().  The truncate
+		 * keeps the chunk dirty, and it is flushed again
+		 */
+		if (r != sb.st_size - msize)
+			log_info("%s: %s: %d of %ld bytes read", diag, p, r,
+				sb.st_size - msize);
 		r = backend_write(dst, flags, sb.st_mode, buf, r,
 			index * chunk_size);
+	}
 	free(buf);
 close_src_fd:
 	close(src_fd);
 free_dst:
 	free(dst);
-	/* a dirty regular file is written to the backend */
+	/* marks the chunk clean unless it is written during the flush */
 	if (flushed && r == KV_SUCCESS) {
-		dirty_flush = kv_lock_flush(key, key_size, diag, 0, 0,
-			write_count);
+		dirty_flush = kv_lock_flush(key, key_size, diag, write_count);
 		if (dirty_flush) {
 			/*
 			 * the chunk was written during the flush.  It is

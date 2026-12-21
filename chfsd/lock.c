@@ -131,14 +131,13 @@ kv_unlock(char *key, size_t key_size)
 }
 
 /*
- * starts a flush of the key, and returns the update count to be passed to
+ * starts a flush of the key, and returns the write count to be passed to
  * kv_lock_flush().  Flushes of keys that share the lock are serialized
  * until kv_flush_end().  Otherwise, an older flush might write the backend
  * after a newer flush marks the chunk clean.
  */
 unsigned long
-kv_lock_flush_start(char *key, size_t key_size, const char *diag, size_t size,
-	off_t off)
+kv_lock_flush_start(char *key, size_t key_size, const char *diag)
 {
 	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&flush_mutex_mem);
 	ABT_cond cond = ABT_COND_MEMORY_GET_HANDLE(&flush_cond_mem);
@@ -151,20 +150,20 @@ kv_lock_flush_start(char *key, size_t key_size, const char *diag, size_t size,
 	holder[n].flushing = 1;
 	ABT_mutex_unlock(mutex);
 
-	kv_lock_internal(key, key_size, diag, size, off);
+	kv_lock_internal(key, key_size, diag, 0, 0);
 	count = holder[n].write_count;
 	kv_unlock_internal(key, key_size);
 	return (count);
 }
 
-/* locks the key, and returns 1 if it is updated after the flush started */
+/* locks the key, and returns 1 if it is written after the flush started */
 int
-kv_lock_flush(char *key, size_t key_size, const char *diag, size_t size,
-	off_t off, unsigned long count)
+kv_lock_flush(char *key, size_t key_size, const char *diag,
+	unsigned long count)
 {
 	int n;
 
-	n = kv_lock_internal(key, key_size, diag, size, off);
+	n = kv_lock_internal(key, key_size, diag, 0, 0);
 	return (holder[n].write_count != count);
 }
 
