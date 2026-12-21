@@ -43,6 +43,9 @@ sh ./test-stop.sh
 # write-back errors
 sh ./test-flush-error.sh
 
+# writes during the flush
+sh ./test-flush-race.sh
+
 (cd test && make clean)
 rm -f $DATA $BACKEND/asan-*
 

@@ -220,7 +220,7 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	static const char diag[] = "fs_write";
 
 	if (path_backend_root())
-		kv_lock(key, key_size, diag, *size, offset);
+		kv_lock_write(key, key_size, diag, *size, offset);
 	if (path_backend_root() && offset > 0 &&
 		fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS) {
 		bdata = backend_read_cache_local(key, key_size, chunk_size,
