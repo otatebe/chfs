@@ -25,7 +25,7 @@ chfsd - CHFS server
 : specifies a database size.  This option is only effective when using the pmemkv and fsdax.  Default is 1 GiB.
 
 -p protocol
-: specifies a protocol like sm, sockets, tcp, and verbs.  Default is sockets.
+: specifies a protocol like sm, sockets, tcp, and verbs.  Default is tcp.
 
 -a
 : uses shared memory for communication within a node in addition to the protocol specified by the -p option (Mercury auto_sm).  Clients detect it from the server address and use it automatically.  The server and clients on the same node need to be executed by the same user, and cross-memory attach needs to be permitted for both of them, for example, by setting kernel.yama.ptrace_scope to 0.  Otherwise, transfers larger than several KiB within a node fail.  With chfsctl, specify it by -O -a.
