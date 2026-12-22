@@ -1641,9 +1641,14 @@ fd_shared_reattach(struct fd_table *tab)
 {
 	if (tab->detached == NULL)
 		return;
-	if (tab->shared == NULL && fd_shared_attach(tab->detached, tab->gen)
-		== 0)
-		tab->shared = tab->detached;
+	if (tab->shared == NULL) {
+		if (fd_shared_attach(tab->detached, tab->gen) == 0)
+			tab->shared = tab->detached;
+		/* released by all others.  The position is kept by tab->pos */
+		else if ((tab->shared = fd_shared_alloc(&tab->gen)) != NULL)
+			__atomic_store_n(&tab->shared->pos, tab->pos,
+				__ATOMIC_RELAXED);
+	}
 	tab->detached = NULL;
 }
 
@@ -1759,8 +1764,8 @@ chfs_exec_prepare(void)
 
 /*
  * should be called when exec fails.  The file positions are shared again if
- * the slots are still used by others.  Otherwise, they are private, which
- * are shared again by the next fork.
+ * the slots are still used by others.  Otherwise, new slots are allocated,
+ * so that the file positions are shared by the next fork.
  */
 void
 chfs_exec_cancel(void)
