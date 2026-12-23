@@ -1755,17 +1755,20 @@ chfs_fork_cancel(void)
  * should be called just before exec, and exit without close.  The buffers are
  * written back, and the slots of the file positions are released.  A new
  * program attaches to the slot again by chfs_fd_import() if it is still used
- * by others.  If exec fails, chfs_exec_cancel() should be called.
+ * by others.  Every file descriptor and fd_mutex are kept locked until
+ * chfs_exec_cancel() is called, so that other threads neither open a file,
+ * whose slot would not be released, nor write to the buffers, which would
+ * not be written back, before exec or exit.  Accesses to the file
+ * descriptors in other threads are blocked meanwhile.  If exec fails,
+ * chfs_exec_cancel() should be called.
  */
 void
 chfs_exec_prepare(void)
 {
 	if (!initialized)
 		return;
-	/* other threads may update the file position meanwhile */
 	fd_lock_all();
 	fd_foreach_locked(fd_shared_detach);
-	fd_unlock_all();
 }
 
 /*
@@ -1778,7 +1781,7 @@ chfs_exec_cancel(void)
 {
 	if (!initialized)
 		return;
-	fd_lock_all();
+	/* locked by chfs_exec_prepare() */
 	fd_foreach_locked(fd_shared_reattach);
 	fd_unlock_all();
 }
