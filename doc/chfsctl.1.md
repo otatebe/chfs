@@ -34,7 +34,7 @@ chfsctl - manage CHFS servers
 : specifies the number of flush threads.  Default is 1.
 
 -p protocol
-: specifies a protocol like sm, sockets, tcp, and verbs.  Default is sockets.
+: specifies a protocol like sm, sockets, tcp, and verbs.  Default is tcp.
 
 -s db_size
 : specifies a database size.  This option is only effective when using the pmemkv and fsdax.  Default is 1 GiB.
