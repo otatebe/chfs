@@ -7,7 +7,7 @@ PATH=@bindir@:@sbindir@:$PATH
 export PATH
 
 : ${USER:=$(id -un)}
-PROTO=sockets
+PROTO=tcp
 BEDIR=
 DBDIR=/tmp/$USER
 DBSIZE=$((1024 * 1024 * 1024))

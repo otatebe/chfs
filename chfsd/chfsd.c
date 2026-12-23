@@ -249,7 +249,7 @@ main(int argc, char *argv[])
 	static sigset_t sigset;
 	margo_instance_id mid;
 	char *db_dir = "/tmp", *hostname = NULL, *log_file = NULL;
-	char *protocol = "sockets", info_string[PATH_MAX];
+	char *protocol = "tcp", info_string[PATH_MAX];
 	char *server_info_file = NULL, *vname = NULL, *virtual_name = NULL;
 	char *addr_name = NULL, *backend_dir = NULL, *subdir = NULL;
 	int opt, foreground = 0, rpc_timeout_msec = 30000, nthreads = 4;
