@@ -300,6 +300,28 @@ void chfs_sync();
 int chfs_stagein(const char *path);
 ```
 
+### Fork and exec
+
+The file position of a regular file is shared by the parent and the child after fork, as other file systems.  An application calling fork or exec needs to call the following APIs.  `chfs_exec_shared_fd()`, `chfs_exec_set_shared_fd()`, `chfs_fd_export()` and `chfs_fd_import()` are needed only to inherit file descriptors of CHFS by exec.  CHFS-zpoline calls them.
+
+```c
+void chfs_fork_prepare(void);
+void chfs_fork_parent(void);
+void chfs_fork_child(void);
+void chfs_fork_cancel(void);
+int chfs_init_margo();
+void chfs_exec_prepare(void);
+void chfs_exec_cancel(void);
+int chfs_exec_shared_fd(void);
+void chfs_exec_set_shared_fd(int fd);
+char *chfs_fd_export(int fd, int share);
+int chfs_fd_import(const char *s);
+```
+
+- Fork: call `chfs_fork_prepare()` just before fork, and `chfs_fork_parent()` in the parent, or `chfs_fork_cancel()` when fork fails.  The child calls `chfs_fork_child()`, and then `chfs_init_margo()`.  margo is initialized only by the thread that called `chfs_init()` in the parent.  When `chfs_init_margo()` is called by another thread, or is not called, margo is initialized at the first access to CHFS, which fails when it is by another thread.  Thus, the child of fork by a thread other than the one that called `chfs_init()` cannot access CHFS, but can call exec.
+- Exec: call `chfs_exec_prepare()` just before exec, and before exit without close, so that the buffers are written back.  If exec fails, call `chfs_exec_cancel()`.  Accesses to CHFS by other threads are blocked between them, and no other API should be called meanwhile.  File descriptors of CHFS are not inherited by exec, since they are not known by the kernel.  Optionally, to inherit them, pass the strings returned by `chfs_fd_export()`, which should be called before `chfs_exec_prepare()` and freed, to the new program, and call `chfs_fd_import()` there after `chfs_init()`.  To share the file position with the new program, set `share`, and pass the file descriptor returned by `chfs_exec_shared_fd()` without `FD_CLOEXEC`, which is given to `chfs_exec_set_shared_fd()` before `chfs_init()`.  When `memfd_create()` is not available, the file position is not shared with the new program.
+- `chfs_fork_prepare()` and `chfs_exec_prepare()` deadlock when they are called by a signal handler interrupting an access to CHFS of the same thread, e.g., `_exit` in a signal handler with CHFS-zpoline.
+
 ## References
 
 1. Osamu Tatebe, Kazuki Obata, Kohei Hiraga, Hiroki Ohtsuji, "[CHFS: Parallel Consistent Hashing File System for Node-local Persistent Memory](https://doi.org/10.1145/3492805.3492807)", Proceedings of the ACM International Conference on High Performance Computing in Asia-Pacific Region (HPC Asia 2022), pp.115-124, 2022

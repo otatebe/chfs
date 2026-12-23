@@ -18,6 +18,15 @@ static struct env {
 	hg_id_t truncate_rpc, remove_rpc, readdir_rpc, unlink_all_rpc, sync_rpc;
 } env;
 
+/* called before using mid, which may initialize margo, see chfs.c */
+static int (*init_hook)(void);
+
+void
+fs_client_set_init_hook(int (*hook)(void))
+{
+	init_hook = hook;
+}
+
 static hg_return_t
 create_rpc_handle(const char *server, hg_id_t rpc_id, hg_handle_t *h,
 	const char *diag)
@@ -25,6 +34,8 @@ create_rpc_handle(const char *server, hg_id_t rpc_id, hg_handle_t *h,
 	hg_addr_t addr;
 	hg_return_t ret;
 
+	if (init_hook && init_hook())
+		return (HG_OTHER_ERROR);
 	ret = margo_addr_lookup(env.mid, server, &addr);
 	if (ret != HG_SUCCESS) {
 		log_error("%s (lookup): %s", diag, HG_Error_to_string(ret));
@@ -376,6 +387,8 @@ fs_rpc_bulk_create(const void *buf, hg_size_t size, hg_uint8_t flags,
 	void *b = (void *)buf;
 	static const char diag[] = "fs_rpc_bulk_create";
 
+	if (init_hook && init_hook())
+		return (HG_OTHER_ERROR);
 	ret = margo_bulk_create(env.mid, 1, &b, &size, flags, bp);
 	if (ret != HG_SUCCESS)
 		log_error("%s: %s", diag, HG_Error_to_string(ret));
@@ -637,6 +650,8 @@ fs_rpc_inode_copy_rdma(const char *server, void *key, size_t key_size,
 
 	if (size == 0)
 		return (HG_SUCCESS);
+	if (init_hook && init_hook())
+		return (HG_OTHER_ERROR);
 	ret = margo_bulk_create(env.mid, 1, &buf, &size, HG_BULK_READ_ONLY,
 		&bulk);
 	if (ret != HG_SUCCESS) {
