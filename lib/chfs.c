@@ -197,7 +197,8 @@ fd_shared_init(void)
 			return;
 		close(fd);
 	}
-	log_notice("%s: memfd: %s", diag, strerror(errno));
+	log_notice("%s: memfd: %s, the file position is not shared after "
+		"exec", diag, strerror(errno));
 #endif
 	/* the file position is shared after fork, but not after exec */
 	fd_shared = mmap(NULL, FD_SHARED_SIZE, PROT_READ|PROT_WRITE,
@@ -811,7 +812,7 @@ create_fd_unlocked(const char *path, uint32_t mode, int chunk_size)
 	tab->cache_flags = FLAGS_FROM_MODE(mode);
 	tab->chunk_size = chunk_size;
 	tab->pos = 0;
-	tab->shared = S_ISDIR(tab->mode) ? NULL : fd_shared_alloc(&tab->gen);
+	tab->shared = NULL;
 	tab->detached = NULL;
 	tab->buf_pos = 0;
 	tab->buf_dirty = 0;
@@ -826,6 +827,8 @@ create_fd(const char *path, uint32_t mode, int chunk_size)
 
 	ABT_mutex_lock(fd_mutex);
 	fd = create_fd_unlocked(path, mode, chunk_size);
+	if (fd >= 0 && !S_ISDIR(fd_table[fd]->mode))
+		fd_table[fd]->shared = fd_shared_alloc(&fd_table[fd]->gen);
 	ABT_mutex_unlock(fd_mutex);
 	return (fd);
 }
@@ -988,6 +991,9 @@ fd_flush_unlocked(int fd)
 	ssize_t s;
 	int r = 0;
 
+	/* fd_lock_all() may see an fd being created, which fails */
+	if (tab == NULL)
+		return (-1); /* EBADF */
 	if (tab->buf_pos > 0 && tab->buf_dirty == 1) {
 		s = chfs_pwrite_internal(fd, tab->buf, tab->buf_pos,
 			tab->buf_off);
@@ -1863,6 +1869,7 @@ chfs_fd_import(const char *s)
 	if (sscanf(s, "%d %u %u %d %lld%n", &slot, &gen, &mode, &chunk_size,
 		&pos, &n) != 5 || n == 0 || s[n] != ' ' || s[n + 1] == '\0' ||
 		pos < 0 || chunk_size <= 0 || !S_ISREG(MODE_MASK(mode))) {
+		log_error("chfs_fd_import: %s: invalid state", s);
 		errno = EINVAL;
 		return (-1);
 	}
@@ -1878,11 +1885,10 @@ chfs_fd_import(const char *s)
 	if (slot >= 0 && slot < FD_SHARED_NUM && fd_shared_from_exec &&
 		fd_shared_attach(&fd_shared[slot], gen) == 0) {
 		/* the slot is still used by others */
-		fd_shared_release(tab);
 		tab->shared = &fd_shared[slot];
 		tab->gen = gen;
 		attached = 1;
-	} else if (tab->shared)
+	} else if ((tab->shared = fd_shared_alloc(&tab->gen)) != NULL)
 		__atomic_store_n(&tab->shared->pos, pos, __ATOMIC_RELAXED);
 	else
 		tab->pos = pos;
