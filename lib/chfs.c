@@ -1813,11 +1813,13 @@ chfs_exec_set_shared_fd(int fd)
 }
 
 /*
- * returns the state of a file descriptor of a regular file to be passed to
- * chfs_fd_import() in a new program after exec, or NULL.  It should be freed.
- * When share is set, the file position is shared by the new program, which
- * requires the shared memory passed by chfs_exec_shared_fd().  The buffer is
- * written back by chfs_exec_prepare(), which should be called after this.
+ * returns the state of a file descriptor of a regular file or a directory to
+ * be passed to chfs_fd_import() in a new program after exec, or NULL.  It
+ * should be freed.  When share is set, the file position of a regular file is
+ * shared by the new program, which requires the shared memory passed by
+ * chfs_exec_shared_fd().  The position of getdents of a directory is not
+ * inherited.  The buffer is written back by chfs_exec_prepare(), which should
+ * be called after this.
  */
 char *
 chfs_fd_export(int fd, int share)
@@ -1830,12 +1832,14 @@ chfs_fd_export(int fd, int share)
 
 	if (tab == NULL)
 		return (NULL); /* EBADF */
-	if (!S_ISREG(tab->mode)) {
+	if (!S_ISREG(tab->mode) && !S_ISDIR(tab->mode)) {
 		errno = EINVAL;
 		return (NULL);
 	}
 	ABT_mutex_lock(tab->mutex);
-	if (tab->shared) {
+	if (S_ISDIR(tab->mode))
+		pos = 0;	/* the position of getdents is not inherited */
+	else if (tab->shared) {
 		pos = __atomic_load_n(&tab->shared->pos, __ATOMIC_RELAXED);
 		if (share) {
 			slot = tab->shared - fd_shared;
@@ -1868,10 +1872,15 @@ chfs_fd_import(const char *s)
 		errno = EINVAL;
 		return (-1);
 	}
-	/* no space before %n not to skip the spaces of the path */
+	/*
+	 * no space before %n not to skip the spaces of the path.  The path of
+	 * the root directory is empty.
+	 */
 	if (sscanf(s, "%d %u %u %d %lld%n", &slot, &gen, &mode, &chunk_size,
-		&pos, &n) != 5 || n == 0 || s[n] != ' ' || s[n + 1] == '\0' ||
-		pos < 0 || chunk_size <= 0 || !S_ISREG(MODE_MASK(mode))) {
+		&pos, &n) != 5 || n == 0 || s[n] != ' ' || pos < 0 ||
+		(!(S_ISREG(MODE_MASK(mode)) && s[n + 1] != '\0' &&
+			chunk_size > 0) &&
+		!(S_ISDIR(MODE_MASK(mode)) && chunk_size >= 0))) {
 		log_error("chfs_fd_import: %s: invalid state", s);
 		errno = EINVAL;
 		return (-1);
@@ -1885,7 +1894,9 @@ chfs_fd_import(const char *s)
 		return (-1);
 	}
 	tab = fd_table[fd];
-	if (slot >= 0 && slot < FD_SHARED_NUM && fd_shared_from_exec &&
+	if (S_ISDIR(tab->mode))
+		;	/* no file position */
+	else if (slot >= 0 && slot < FD_SHARED_NUM && fd_shared_from_exec &&
 		fd_shared_attach(&fd_shared[slot], gen) == 0) {
 		/* the slot is still used by others */
 		tab->shared = &fd_shared[slot];
