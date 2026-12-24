@@ -723,8 +723,8 @@ int
 chfs_init_margo()
 {
 	pthread_mutex_lock(&margo_mutex);
-	margo_pending = 1;
-	if (margo_init_child_unlocked() == -1)
+	/* nothing to do when margo is already initialized by an RPC */
+	if (margo_pending && margo_init_child_unlocked() == -1)
 		log_info("chfs_init_margo: deferred to the first RPC");
 	pthread_mutex_unlock(&margo_mutex);
 	return (0);
