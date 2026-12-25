@@ -125,6 +125,18 @@ is_shutdown_requested(void)
 	return (requested);
 }
 
+/* flushes dirty data left by the previous execution */
+static void *
+flush_dirty(void *arg)
+{
+	int n = fs_inode_flush_enq_dirty();
+
+	if (n > 0)
+		log_notice("flush_dirty: %d dirty entries left by the previous "
+			"execution", n);
+	return (NULL);
+}
+
 void *
 handle_sig(void *arg)
 {
@@ -424,6 +436,10 @@ main(int argc, char *argv[])
 	}
 
 	fs_server_init(mid, db_dir, db_size, rpc_timeout_msec, niothreads);
+	if (nflushthreads > 0) {
+		pthread_create(&t, NULL, flush_dirty, NULL);
+		pthread_detach(t);
+	}
 
 	ring_set_heartbeat_timeout(heartbeat_interval * 10);
 	log_debug("heartbeat interval: %d (timeout %d)",

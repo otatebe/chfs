@@ -74,6 +74,9 @@ sh ./test-flush-error.sh
 # writes during the flush
 sh ./test-flush-race.sh
 
+# failed flushes, and dirty data left at stop
+sh ./test-flush-retry.sh
+
 # no space without a backend
 sh ./test-no-space-nobackend.sh
 
