@@ -298,7 +298,13 @@ fs_inode_flush_sync(void)
 
 	fs_server_rpc_wait_disable();
 	ABT_mutex_lock(mutex);
-	while (num_deq_wait < num_threads && !stop_requested)
+	/*
+	 * a thread waiting in fs_inode_flush_deq() is still counted after
+	 * it is signaled by fs_inode_flush_enq() until it runs, so the list
+	 * is also checked
+	 */
+	while ((num_deq_wait < num_threads || flush_list.head != NULL) &&
+		!stop_requested)
 		ABT_cond_wait(sync_cond, mutex);
 	/* does not wait for retries */
 	n = num_retry;
