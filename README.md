@@ -149,6 +149,8 @@ When using CHFS-zpoline, CHFS is virtually mounted on /chfs, or / when specifyin
 % LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 ```
 
+For fork, exec and limitations, see [README of CHFS-zpoline](https://github.com/otatebe/chfs-zpoline).
+
 ## CHFS commands
 
 - [chlist(1)](doc/chlist.1.md) - list CHFS servers
@@ -165,7 +167,7 @@ When using CHFS-zpoline, CHFS is virtually mounted on /chfs, or / when specifyin
 - CHFS_SUBDIR_PATH - current working directory in CHFS
 - CHFS_CHUNK_SIZE - chunk size
 - CHFS_ASYNC_ACCESS - set 1 to enable asynchronous accesses
-- CHFS_BUF_SIZE - buffer size
+- CHFS_BUF_SIZE - buffer size, not smaller than the chunk size of a file.  Default is the chunk size of a file
 - CHFS_LOOKUP_LOCAL - set 1 to connect to a local chfsd only
 - CHFS_LOOKUP_RELAY_GROUP - group number for relayed connections to chfsd
 - CHFS_LOOKUP_RELAY_GROUP_AUTO - set 1 for setting group number automatically for relayed connections to chfsd

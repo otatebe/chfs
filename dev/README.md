@@ -18,7 +18,7 @@
 
       $ make up
 
-  This executes four contaiers using the docker image.  You can login to all containers by ssh.  For details, see docker-compose.yml.
+  This executes four containers using the docker image.  You can login to all containers by ssh.  For details, see docker-compose.yml.
 
 - login to a container
 
@@ -31,6 +31,8 @@
 - execute a test script (in a container)
 
       c1$ sh test.sh
+
+  It accesses CHFS by chfuse.  `sh test.sh 2` accesses it by CHFS-zpoline with the backend directory /.
 
   This also executes test-auto-sm.sh, which tests shared memory within a node (chfsd -a).  When kernel.yama.ptrace_scope is not 0, it executes chfsd with the CAP_SYS_PTRACE capability and CHFS_RDMA_THRESH=0, and the transfer of large inline replies is not tested.  To test it, set ptrace_scope to 0 on the host, which is the WSL distribution when using Docker on WSL2.
 
