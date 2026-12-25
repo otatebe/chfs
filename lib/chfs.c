@@ -995,8 +995,8 @@ chfs_pwrite_internal(int fd, const void *buf, size_t size, off_t offset);
 
 /*
  * writes back dirty data and invalidates the buffer.  When it fails, the
- * data is discarded and EIO is kept in buf_err to be reported later as other
- * file systems.  The cause is logged when the RPC fails.
+ * data is discarded and ENOSPC or EIO is kept in buf_err to be reported later
+ * as other file systems.  The cause is logged when the RPC fails.
  */
 static int
 fd_flush_unlocked(int fd)
@@ -1013,7 +1013,8 @@ fd_flush_unlocked(int fd)
 			tab->buf_off);
 		if (s != tab->buf_pos) {
 			if (tab->buf_err == 0)
-				tab->buf_err = EIO;
+				tab->buf_err = s == -1 && errno == ENOSPC ?
+					ENOSPC : EIO;
 			r = -1;
 		}
 	}

@@ -74,11 +74,15 @@ backend_write_key(const char *key, mode_t mode,
 	int r;
 	static const char diag[] = "backend_write_key";
 
+	/*
+	 * it is called when there is no space in chfsd.  Without a backend,
+	 * it is reported as no space
+	 */
 	dst = path_backend(key);
 	if (dst == NULL) {
-		r = KV_ERR_NO_BACKEND_PATH;
-		log_debug("%s: %s", diag, kv_err_string(r));
-		return (r);
+		log_debug("%s: %s", diag,
+			kv_err_string(KV_ERR_NO_BACKEND_PATH));
+		return (KV_ERR_NO_SPACE);
 	}
 	r = backend_write(dst, O_WRONLY|O_CREAT, mode, buf, size, off);
 	free(dst);
