@@ -2,7 +2,7 @@
 CFLAGS=$(shell pkg-config --cflags chfs) $(SANFLAGS)
 LIBS=$(shell pkg-config --libs chfs) $(SANFLAGS)
 
-all: test flush_error flush_race
+all: test flush_error flush_race no_space_nobackend
 
 test: test.c
 	cc -O -Wall test.c -o test $(CFLAGS) $(LIBS)
@@ -13,5 +13,8 @@ flush_error: flush_error.c
 flush_race: flush_race.c
 	cc -O -Wall -pthread -I../../lib flush_race.c -o flush_race $(CFLAGS) $(LIBS)
 
+no_space_nobackend: no_space_nobackend.c
+	cc -O -Wall no_space_nobackend.c -o no_space_nobackend $(CFLAGS) $(LIBS)
+
 clean:;
-	rm -f test flush_error flush_race
+	rm -f test flush_error flush_race no_space_nobackend
