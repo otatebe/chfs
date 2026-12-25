@@ -25,7 +25,17 @@ mkdir -p $SCR
 eval $(chfsctl -h $HOSTS -c $SCR $OPT -L log start)
 env -u CHFS_BACKEND_PATH test/no_space_nobackend $SIZE || st=1
 chfsctl -h $HOSTS -c $SCR stop > /dev/null 2>&1 || :
-[ $PMEMKV = 1 ] || sudo umount $SCR
+# chfsd may still be running after chfsctl stop
+if [ $PMEMKV = 0 ]; then
+	for i in $(seq 30); do
+		sudo umount $SCR 2> /dev/null && break
+		sleep 1
+	done
+	if mountpoint -q $SCR; then
+		echo $SCR: cannot unmount
+		exit 1
+	fi
+fi
 rm -rf $SCR
 rm -f $HOSTS
 exit $st
