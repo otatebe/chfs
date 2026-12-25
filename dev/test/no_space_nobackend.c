@@ -9,15 +9,16 @@
 #include <chfs.h>
 
 /*
- * usage: no_space_nobackend
+ * usage: no_space_nobackend file_size_in_MiB
  *
- * Writes 4 MiB to a server whose scratch directory is smaller than it,
- * without a backend, and checks that the write fails by ENOSPC, both by
- * the buffer and without the buffer.
+ * Writes a file to a server whose scratch directory or pmemkv pool is
+ * smaller than it, without a backend, and checks that the write fails by
+ * ENOSPC, both by the buffer and without the buffer.
  */
 
 #define CHUNK_SIZE	65536
-#define FILE_SIZE	(4 << 20)
+
+static int file_size;
 
 static int
 write_until_error(char *f, int bsize)
@@ -28,12 +29,12 @@ write_until_error(char *f, int bsize)
 
 	fd = chfs_create_chunk_size(f, O_WRONLY, 0644, CHUNK_SIZE);
 	assert(fd != -1);
-	for (n = 0; n < FILE_SIZE; n += r) {
+	for (n = 0; n < file_size; n += r) {
 		r = chfs_write(fd, buf, bsize);
 		if (r != bsize)
 			break;
 	}
-	if (n == FILE_SIZE)
+	if (n == file_size)
 		r = chfs_fsync(fd);
 	err = errno;
 	chfs_close(fd);
@@ -48,6 +49,11 @@ main(int argc, char *argv[])
 {
 	int fail = 0;
 
+	if (argc != 2) {
+		fprintf(stderr, "usage: no_space_nobackend file_size_in_MiB\n");
+		return (2);
+	}
+	file_size = atoi(argv[1]) << 20;
 	assert(chfs_init(NULL) == 0);
 	/* the size of the buffer */
 	fail |= write_until_error("no-space-1", CHUNK_SIZE);
