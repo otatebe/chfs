@@ -40,7 +40,7 @@ chfsd - CHFS server
 : specify a subdir that is considered to be a root directory in CHFS for the backend directory.  This option is effective with -b option.
 
 -F num_flush_threads
-: specify the number of flush threads.  Default is 1.  0 means no flush.  This option is effective with -b option.  A failed flush is retried after 1, 2, 4, 8, 16, 32 and then every 60 seconds.  It is tried once more at stop, and is left dirty if it fails.  Dirty data left in db_dir by the previous execution is flushed at start, when db_dir is not cleaned.
+: specify the number of flush threads.  Default is 1.  0 means no flush.  This option is effective with -b option.  A failed flush is retried after 1 second, and the interval is doubled up to 60 seconds.  It is tried once more at stop, and is left dirty if it fails.  Dirty data left in db_dir by the previous execution is flushed at start, when db_dir is not cleaned.
 
 -U flush_interval
 : specify the flush interval in seconds.  If it is negative, dirty files are flushed immediately.  If it is zero or larger, dirty files are flushed after the interval from the last I/O activity.  Default is 1.  This option is effective with -b option.

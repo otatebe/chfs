@@ -803,7 +803,13 @@ fs_inode_unlink_chunk_all(char *path, int i)
 
 static int num_dirty;
 
-/* enqueues a dirty chunk or directory.  path is "./key" or "./key:index" */
+/* nftw() starts at ENQ_DIRTY_TOP, and a path is ENQ_DIRTY_TOP "/" key */
+#define ENQ_DIRTY_TOP		"."
+#define ENQ_DIRTY_TOP_LEN	(sizeof(ENQ_DIRTY_TOP "/") - 1)
+/* maximum number of directories nftw() keeps open */
+#define ENQ_DIRTY_NOPENFD	16
+
+/* enqueues a dirty chunk or directory.  key is "key" or "key:index" */
 static int
 enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 {
@@ -816,11 +822,11 @@ enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 	if (get_metadata(path, &size, &flags) <= 0 ||
 		!(flags & CHFS_FS_DIRTY))
 		return (0);
-	key = strdup(path + 2);
+	key = strdup(path + ENQ_DIRTY_TOP_LEN);
 	if (key == NULL)
 		return (0);
 	key_size = strlen(key) + 1;
-	c = strrchr(key + ftw->base - 2, ':');
+	c = strrchr(key + ftw->base - ENQ_DIRTY_TOP_LEN, ':');
 	if (c != NULL)
 		*c = '\0';
 	fs_inode_flush_enq(key, key_size);
@@ -837,7 +843,7 @@ int
 fs_inode_flush_enq_dirty(void)
 {
 	num_dirty = 0;
-	if (nftw(".", enq_dirty, 16, FTW_PHYS) == -1)
+	if (nftw(ENQ_DIRTY_TOP, enq_dirty, ENQ_DIRTY_NOPENFD, FTW_PHYS) == -1)
 		log_error("fs_inode_flush_enq_dirty: %s", strerror(errno));
 	return (num_dirty);
 }

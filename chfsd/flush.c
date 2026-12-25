@@ -24,8 +24,14 @@ struct entry {
 	struct timespec due;	/* time to retry */
 };
 
-/* a failed flush is retried after 1, 2, 4, ... seconds, up to 60 seconds */
+/*
+ * a failed flush is retried after RETRY_INTERVAL_MIN seconds, and the
+ * interval is doubled up to RETRY_INTERVAL_MAX seconds.  retry_thread()
+ * checks the retries every RETRY_CHECK_INTERVAL seconds
+ */
+#define RETRY_INTERVAL_MIN	1
 #define RETRY_INTERVAL_MAX	60
+#define RETRY_CHECK_INTERVAL	1
 
 static ABT_mutex_memory mutex_mem = ABT_MUTEX_INITIALIZER;
 static ABT_cond_memory notempty_cond_mem = ABT_COND_INITIALIZER;
@@ -181,7 +187,7 @@ retry_thread(void *a)
 		ABT_COND_MEMORY_GET_HANDLE(&notempty_cond_mem);
 
 	while (1) {
-		sleep(1);
+		sleep(RETRY_CHECK_INTERVAL);
 		ABT_mutex_lock(mutex);
 		if (stop_requested) {
 			ABT_mutex_unlock(mutex);
@@ -240,7 +246,7 @@ static int
 fs_inode_flush_retry(struct entry *e, int err)
 {
 	struct entry *r = NULL;
-	int interval, stop;
+	int interval, stop, i;
 	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&mutex_mem);
 	static const char diag[] = "flush";
 
@@ -252,7 +258,11 @@ fs_inode_flush_retry(struct entry *e, int err)
 	case KV_ERR_NOT_SUPPORTED:
 		return (0);
 	}
-	interval = e->retry < 6 ? 1 << e->retry : RETRY_INTERVAL_MAX;
+	interval = RETRY_INTERVAL_MIN;
+	for (i = 0; i < e->retry && interval < RETRY_INTERVAL_MAX; ++i)
+		interval *= 2;
+	if (interval > RETRY_INTERVAL_MAX)
+		interval = RETRY_INTERVAL_MAX;
 
 	ABT_mutex_lock(mutex);
 	stop = stop_requested && e->retry > 0;
