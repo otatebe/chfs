@@ -299,6 +299,44 @@ test_buffered_write(char *f, int chunk_size)
 	puts("done");
 }
 
+/* lseek(SEEK_END) when the file position is beyond the end of the file */
+static void
+test_seek_end(char *f, int chunk_size)
+{
+	int fd;
+	char buf[16];
+
+	printf("test_seek_end: %s chunk %d: ", f, chunk_size);
+	fflush(stdout);
+	fd = chfs_create_chunk_size(f, O_RDWR, 0644, chunk_size);
+	assert(fd != -1);
+	assert(chfs_write(fd, "0123456789", 10) == 10);
+
+	assert(chfs_seek(fd, 100, SEEK_SET) == 100);
+	assert(chfs_seek(fd, 0, SEEK_END) == 10);
+	assert(chfs_seek(fd, -5, SEEK_END) == 5);
+	assert(chfs_read(fd, buf, sizeof buf) == 5);
+	assert(memcmp(buf, "56789", 5) == 0);
+
+	/* a buffered write extends the file */
+	assert(chfs_seek(fd, 0, SEEK_END) == 10);
+	assert(chfs_write(fd, "ab", 2) == 2);
+	assert(chfs_seek(fd, 0, SEEK_SET) == 0);
+	assert(chfs_seek(fd, 0, SEEK_END) == 12);
+
+	/* truncated below the file position */
+	assert(chfs_seek(fd, 4, SEEK_SET) == 4);
+	_(chfs_ftruncate(fd, 2));
+	assert(chfs_seek(fd, 0, SEEK_END) == 2);
+
+	/* the result is negative */
+	assert(chfs_seek(fd, -3, SEEK_END) == -1 && errno == EINVAL);
+	_(chfs_close(fd));
+
+	test_unlink(f);
+	puts("done");
+}
+
 #define MANY_FDS	250	/* the initial fd table size is 100 */
 
 /* open many files to expand the fd table */
@@ -433,6 +471,10 @@ main(int argc, char *argv[])
 	test_readdir("a");
 	test_bad_fd("a");
 	test_buffered_write("a", 64);
+	test_seek_end("a", 64);
+	chfs_set_async_access(1);
+	test_seek_end("a", 64);
+	chfs_set_async_access(0);
 	test_getdents("a");
 	test_many_fds("a");
 

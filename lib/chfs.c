@@ -2485,13 +2485,12 @@ chfs_seek(int fd, off_t off, int whence)
 			pos = fd_pos_get(fd);
 		break;
 	case SEEK_END:
+		/* the size includes the data written by this fd */
 		fd_flush(fd);
-		pos = fd_pos_get(fd);
-		if (chfs_stat_internal(tab->path, 0, &sb) == 0) {
-			if (pos < sb.st_size)
-				pos = sb.st_size;
-			pos = fd_pos_set(fd, pos + off);
-		}
+		if (chfs_stat_internal(tab->path, 0, &sb))
+			return (-1);
+		pos = fd_pos_set(fd, sb.st_size + off);
+		break;
 	default:
 		break;
 	}
