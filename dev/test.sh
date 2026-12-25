@@ -33,6 +33,18 @@ s1=$(ls -l ~/chfs/configure | awk '{ print $5 }')
 s2=$($CFS ls -l $APATH/configure | awk '{ print $5 }')
 [ $s1 = $s2 ]
 
+# partial writes at the start of chunks of a file only in the backend
+head -c 100000 ~/chfs/configure > $BACKEND/test-partial
+cp $BACKEND/test-partial $BACKEND/test-partial.exp
+for f in test-partial test-partial.exp; do
+	[ $f = test-partial ] && P="$CFS" D=$APATH || P= D=$BACKEND
+	printf AB | $P dd of=$D/$f bs=2 count=1 conv=notrunc,nocreat \
+		2> /dev/null
+	printf CD | $P dd of=$D/$f bs=2 seek=32768 count=1 \
+		conv=notrunc,nocreat 2> /dev/null
+done
+$CFS cmp $APATH/test-partial $BACKEND/test-partial.exp
+
 # chfind
 chfind $APATH
 

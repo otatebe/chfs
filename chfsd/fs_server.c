@@ -221,7 +221,11 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 
 	if (path_backend_root())
 		kv_lock_write(key, key_size, diag, *size, offset);
-	if (path_backend_root() && offset > 0 &&
+	/*
+	 * a chunk only in the backend is read back unless the write covers
+	 * the whole chunk.  Otherwise, the rest of the chunk is hidden
+	 */
+	if (path_backend_root() && (offset > 0 || *size < chunk_size) &&
 		fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS) {
 		bdata = backend_read_cache_local(key, key_size, chunk_size,
 			NULL, NULL);
