@@ -46,6 +46,7 @@ chmod 555 $BACKEND/$D
 $CFS sh -c "printf restart > $APATH/$D/g"
 $CFS sh -c "printf colon > $APATH/$D/log:x"
 $CFS sh -c "printf time > $APATH/$D/t-12:30:01"
+$CFS sh -c "printf num > $APATH/$D/log:1"
 $CFS mkdir $APATH/$D/dir
 # chfuse creates it, but returns an error since getattr follows the link
 $CFS ln -s target $APATH/$D/link || :
@@ -57,6 +58,7 @@ start
 wait_backend g restart 30 || st=1
 wait_backend log:x colon 30 || st=1
 wait_backend t-12:30:01 time 30 || st=1
+wait_backend log:1 num 30 || st=1
 for i in $(seq 30); do
 	[ -d $BACKEND/$D/dir -a -L $BACKEND/$D/link ] && break
 	sleep 1

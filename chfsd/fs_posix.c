@@ -94,27 +94,71 @@ fs_inode_init(char *dir, int niothreads)
 	log_info("fs_inode_init: path %s", dir);
 }
 
+/*
+ * A key is "name" or "name\0index", and its path is "name" or "name:index".
+ * CHUNK_SEP in the name is doubled in the path.  Otherwise, chunk 1 of
+ * "log" and a file "log:1" are the same path
+ */
+#define CHUNK_SEP	':'
+
 /* free needed */
 static char *
 key_to_path(char *key, size_t key_size)
 {
-	char *path;
-	size_t klen;
+	char *path, *p;
+	size_t klen, i, num_sep = 0;
 
 	while (*key == '/')
 		++key, --key_size;
 	if (*key == '\0')
 		return (strdup("."));
 
-	path = malloc(key_size);
+	klen = strlen(key);
+	for (i = 0; i < klen; ++i)
+		if (key[i] == CHUNK_SEP)
+			++num_sep;
+	p = path = malloc(key_size + num_sep);
 	if (path == NULL)
 		return (NULL);
-	memcpy(path, key, key_size);
-
-	klen = strlen(key);
-	if (klen + 1 < key_size)
-		path[klen] = ':';
+	for (i = 0; i < klen; ++i) {
+		if (key[i] == CHUNK_SEP)
+			*p++ = CHUNK_SEP;
+		*p++ = key[i];
+	}
+	if (klen + 1 < key_size) {
+		*p++ = CHUNK_SEP;
+		/* index including '\0' */
+		memcpy(p, key + klen + 1, key_size - klen - 1);
+	} else
+		*p = '\0';
 	return (path);
+}
+
+/*
+ * converts a path made by key_to_path() to the key in place, and returns
+ * the key size.  It returns 0 if key_to_path() does not make the path,
+ * e.g., "log:x" created by the previous version
+ */
+static size_t
+path_to_key(char *path)
+{
+	char *s = path, *d = path;
+	size_t len;
+
+	while (*s != '\0') {
+		if (*s == CHUNK_SEP && *++s != CHUNK_SEP) {
+			/* index */
+			len = strlen(s);
+			if (len == 0 || strspn(s, "0123456789") != len)
+				return (0);
+			*d++ = '\0';
+			memmove(d, s, len + 1);
+			return (d - path + len + 1);
+		}
+		*d++ = *s++;
+	}
+	*d = '\0';
+	return (d - path + 1);
 }
 
 #define FS_XATTR_CHUNK_SIZE "user.chunk_size"
@@ -734,6 +778,21 @@ fs_inode_remove(char *key, size_t key_size)
 	return (fs_err(r, diag));
 }
 
+/*
+ * returns 1 if the file name in the scratch directory is chunk 1 or later,
+ * or is not made by key_to_path()
+ */
+static int
+is_chunk_or_invalid(const char *name)
+{
+	while ((name = strchr(name, CHUNK_SEP)) != NULL) {
+		if (name[1] != CHUNK_SEP)
+			return (1);
+		name += 2;
+	}
+	return (0);
+}
+
 int
 fs_inode_readdir(char *path, void (*cb)(struct dirent *, struct stat *, void *),
 	void *arg)
@@ -755,7 +814,7 @@ fs_inode_readdir(char *path, void (*cb)(struct dirent *, struct stat *, void *),
 	if (dp != NULL) {
 		r = 0;
 		while ((dent = readdir(dp)) != NULL) {
-			if (strchr(dent->d_name, ':'))
+			if (is_chunk_or_invalid(dent->d_name))
 				continue;
 			pp = make_path(p, dent->d_name);
 			if (pp != NULL) {
@@ -769,6 +828,8 @@ fs_inode_readdir(char *path, void (*cb)(struct dirent *, struct stat *, void *),
 				continue;
 			if (S_ISREG(sb.st_mode))
 				sb.st_size -= msize;
+			/* d_name is changed to the name in CHFS */
+			path_to_key(dent->d_name);
 			cb(dent, &sb, arg);
 		}
 		closedir(dp);
@@ -781,8 +842,8 @@ fs_inode_readdir(char *path, void (*cb)(struct dirent *, struct stat *, void *),
 int
 fs_inode_unlink_chunk_all(char *path, int i)
 {
-	char p[PATH_MAX];
-	int len, klen;
+	char p[PATH_MAX], *pp;
+	int len, klen, r;
 
 	if (path == NULL)
 		return (0);
@@ -793,10 +854,13 @@ fs_inode_unlink_chunk_all(char *path, int i)
 		klen = len + 1 + strlen(p + len + 1) + 1;
 		if (!ring_list_is_in_charge(p, klen))
 			continue;
-		p[len] = ':';
-		if (unlink(p))
+		pp = key_to_path(p, klen);
+		if (pp == NULL)
 			break;
-		p[len] = '\0';
+		r = unlink(pp);
+		free(pp);
+		if (r)
+			break;
 	}
 	return (0);
 }
@@ -808,17 +872,6 @@ static int num_dirty;
 #define ENQ_DIRTY_TOP_LEN	(sizeof(ENQ_DIRTY_TOP "/") - 1)
 /* maximum number of directories nftw() keeps open */
 #define ENQ_DIRTY_NOPENFD	16
-
-/*
- * returns 1 if s is a chunk index added by key_to_path(), which does not
- * have leading zeros and is not 0.  A file name such as "log:x" and
- * "12:30:01" is not a chunk, although "log:30" cannot be distinguished
- */
-static int
-is_chunk_index(const char *s)
-{
-	return (*s != '\0' && *s != '0' && s[strspn(s, "0123456789")] == '\0');
-}
 
 /*
  * returns 1 if a directory or a symlink should be created in the backend.
@@ -840,12 +893,12 @@ is_missing_in_backend(const char *key)
 
 /*
  * enqueues a dirty chunk, or a directory or a symlink that is not in the
- * backend.  The name of a chunk is "key" or "key:index"
+ * backend
  */
 static int
 enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 {
-	char *key, *c;
+	char *key;
 	size_t size, key_size;
 	int16_t flags = 0;
 	int r;
@@ -863,12 +916,12 @@ enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 	key = strdup(path + ENQ_DIRTY_TOP_LEN);
 	if (key == NULL)
 		return (0);
-	key_size = strlen(key) + 1;
-	if (type == FTW_F) {
-		c = strrchr(key + ftw->base - ENQ_DIRTY_TOP_LEN, ':');
-		if (c != NULL && is_chunk_index(c + 1))
-			*c = '\0';
-	} else if (!is_missing_in_backend(key))
+	key_size = path_to_key(key);
+	if (key_size == 0) {
+		log_error("enq_dirty: %s: invalid name, not flushed", path);
+		goto free_key;
+	}
+	if (type != FTW_F && !is_missing_in_backend(key))
 		goto free_key;
 	fs_inode_flush_enq(key, key_size);
 	++num_dirty;
