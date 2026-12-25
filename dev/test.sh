@@ -62,6 +62,9 @@ sh ./test-flush-error.sh
 # writes during the flush
 sh ./test-flush-race.sh
 
+# no space without a backend
+sh ./test-no-space-nobackend.sh
+
 # Mercury auto_sm
 sh ./test-auto-sm.sh
 
