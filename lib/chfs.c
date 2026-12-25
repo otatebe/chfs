@@ -715,6 +715,20 @@ margo_init_hook(void)
 }
 
 /*
+ * returns -1 with EIO when CHFS cannot be accessed in the child of fork.
+ * It is called before an access that does not need an RPC immediately,
+ * such as a buffered write, so that it does not succeed and is lost.
+ */
+static int
+margo_check(void)
+{
+	if (margo_init_hook() == 0)
+		return (0);
+	errno = EIO;
+	return (-1);
+}
+
+/*
  * should be called by the child after fork.  When the thread that forked is
  * not the one that called chfs_init(), the initialization is deferred to
  * the first RPC, so that the child can call exec without accessing CHFS.
@@ -2189,6 +2203,8 @@ chfs_pwrite(int fd, const void *buf, size_t size, off_t offset)
 {
 	ssize_t s;
 
+	if (margo_check())
+		return (-1);
 	s = fd_write(fd, buf, size, offset);
 	if (s != 0)
 		return (s);
@@ -2200,6 +2216,9 @@ chfs_write(int fd, const void *buf, size_t size)
 {
 	off_t pos;
 
+	/* the file position is not changed */
+	if (margo_check())
+		return (-1);
 	pos = fd_pos_fetch_and_add(fd, size);
 	/* dont care even if EBADF */
 	return (chfs_pwrite(fd, buf, size, pos));
