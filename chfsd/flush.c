@@ -10,6 +10,7 @@
 #include "fs_hook.h"
 #include "fs.h"
 #include "key.h"
+#include "murmur3.h"
 #include "log.h"
 
 static int num_threads = 0;
@@ -22,6 +23,7 @@ struct entry {
 	size_t size;
 	int retry;		/* number of retries */
 	struct timespec due;	/* time to retry */
+	struct entry *hash_next;	/* next entry in retry_table */
 };
 
 /*
@@ -48,6 +50,11 @@ static struct fs_flush_list {
 /* entries waiting for a retry, which are not ordered */
 static struct entry *retry_list = NULL;
 static int num_retry = 0;
+
+/* hash table of the entries in retry_list to find the same key */
+#define RETRY_TABLE_SIZE	16381
+#define RETRY_HASH_SEED		1234
+static struct entry *retry_table[RETRY_TABLE_SIZE];
 
 static int
 get_num_threads(void)
@@ -152,25 +159,49 @@ timespec_le(const struct timespec *t1, const struct timespec *t2)
 }
 
 /*
- * removes an entry from retry_list that is due, or any entry when stop is
- * requested.  It should be called with the mutex locked
+ * returns the index of retry_table.  The functions of retry_list and
+ * retry_table except this should be called with the mutex locked
  */
-static struct entry *
-retry_list_deq(void)
+static int
+retry_table_index(struct entry *e)
 {
-	struct entry **prev, *e;
-	struct timespec now;
+	uint32_t hash;
 
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	for (prev = &retry_list; (e = *prev) != NULL; prev = &e->next) {
-		if (stop_requested || timespec_le(&e->due, &now)) {
-			*prev = e->next;
-			e->next = NULL;
-			--num_retry;
-			return (e);
-		}
-	}
-	return (NULL);
+	MurmurHash3_x86_32(e->key, e->size, RETRY_HASH_SEED, &hash);
+	return (hash % RETRY_TABLE_SIZE);
+}
+
+/* adds an entry, and returns 0 if the same key is already in retry_list */
+static int
+retry_list_enq(struct entry *e)
+{
+	struct entry *r;
+	int i = retry_table_index(e);
+
+	for (r = retry_table[i]; r != NULL; r = r->hash_next)
+		if (eq_entry(r, e))
+			return (0);
+	e->hash_next = retry_table[i];
+	retry_table[i] = e;
+	e->next = retry_list;
+	retry_list = e;
+	++num_retry;
+	return (1);
+}
+
+/* removes the entry pointed by prev from retry_list */
+static struct entry *
+retry_list_remove(struct entry **prev)
+{
+	struct entry *e = *prev, **p = &retry_table[retry_table_index(e)];
+
+	*prev = e->next;
+	e->next = NULL;
+	while (*p != e)
+		p = &(*p)->hash_next;
+	*p = e->hash_next;
+	--num_retry;
+	return (e);
 }
 
 /*
@@ -180,7 +211,8 @@ retry_list_deq(void)
 static void *
 retry_thread(void *a)
 {
-	struct entry *e;
+	struct entry *e, **prev;
+	struct timespec now;
 	int moved;
 	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&mutex_mem);
 	ABT_cond notempty_cond =
@@ -194,7 +226,14 @@ retry_thread(void *a)
 			break;
 		}
 		moved = 0;
-		while ((e = retry_list_deq()) != NULL) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		prev = &retry_list;
+		while (*prev != NULL) {
+			if (!timespec_le(&(*prev)->due, &now)) {
+				prev = &(*prev)->next;
+				continue;
+			}
+			e = retry_list_remove(prev);
 			*flush_list.tail = e;
 			flush_list.tail = &e->next;
 			++moved;
@@ -224,8 +263,8 @@ fs_inode_flush_deq(void)
 		--num_deq_wait;
 	}
 	/* when stop is requested, entries to retry are tried once more */
-	if (flush_list.head == NULL && stop_requested)
-		e = retry_list_deq();
+	if (flush_list.head == NULL && retry_list != NULL && stop_requested)
+		e = retry_list_remove(&retry_list);
 	else if (flush_list.head) {
 		e = flush_list.head;
 		flush_list.head = e->next;
@@ -245,8 +284,7 @@ fs_inode_flush_deq(void)
 static int
 fs_inode_flush_retry(struct entry *e, int err)
 {
-	struct entry *r = NULL;
-	int interval, stop, i;
+	int interval, stop, i, added = 0;
 	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&mutex_mem);
 	static const char diag[] = "flush";
 
@@ -266,34 +304,25 @@ fs_inode_flush_retry(struct entry *e, int err)
 
 	ABT_mutex_lock(mutex);
 	stop = stop_requested && e->retry > 0;
-	if (!stop)
-		for (r = retry_list; r != NULL; r = r->next)
-			if (eq_entry(r, e))
-				break;
-	if (r != NULL) {
-		/* the same chunk is already to be retried */
-		ABT_mutex_unlock(mutex);
-		return (0);
-	}
 	if (!stop) {
 		++e->retry;
 		clock_gettime(CLOCK_MONOTONIC, &e->due);
 		e->due.tv_sec += interval;
-		e->next = retry_list;
-		retry_list = e;
-		++num_retry;
+		/* not added if the same chunk is already to be retried */
+		added = retry_list_enq(e);
+		/* e may be freed by another thread after unlock */
+		if (added)
+			log_notice("%s: %s:%d: %s, retry %d in %d seconds",
+				diag, (char *)e->key,
+				key_index(e->key, e->size),
+				kv_err_string(err), e->retry, interval);
 	}
 	ABT_mutex_unlock(mutex);
 
-	if (stop) {
+	if (stop)
 		log_error("%s: %s:%d: %s, left dirty", diag, (char *)e->key,
 			key_index(e->key, e->size), kv_err_string(err));
-		return (0);
-	}
-	log_notice("%s: %s:%d: %s, retry %d in %d seconds", diag,
-		(char *)e->key, key_index(e->key, e->size), kv_err_string(err),
-		e->retry, interval);
-	return (1);
+	return (added);
 }
 
 void

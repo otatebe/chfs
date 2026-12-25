@@ -26,6 +26,7 @@ wait_backend() {
 
 chfsctl -h hosts $OPT stop 2> /dev/null || :
 chfsctl -h hosts clean
+[ ! -d $BACKEND/$D ] || chmod 755 $BACKEND/$D
 rm -rf $BACKEND/$D
 mkdir $BACKEND/$D
 start
@@ -38,15 +39,32 @@ sleep 5
 chmod 755 $BACKEND/$D
 wait_backend f retry 40 || st=1
 
-# left dirty at stop, and flushed at the next start
+# left dirty at stop, and flushed at the next start.  A file name including
+# ':' should not be flushed to another file as a chunk
+printf base > $BACKEND/$D/log
 chmod 555 $BACKEND/$D
 $CFS sh -c "printf restart > $APATH/$D/g"
+$CFS sh -c "printf colon > $APATH/$D/log:x"
+$CFS sh -c "printf time > $APATH/$D/t-12:30:01"
+$CFS mkdir $APATH/$D/dir
+# chfuse creates it, but returns an error since getattr follows the link
+$CFS ln -s target $APATH/$D/link || :
 sleep 5
 chfsctl -h hosts $OPT stop
 [ ! -f $BACKEND/$D/g ] || st=1
 chmod 755 $BACKEND/$D
 start
 wait_backend g restart 30 || st=1
+wait_backend log:x colon 30 || st=1
+wait_backend t-12:30:01 time 30 || st=1
+for i in $(seq 30); do
+	[ -d $BACKEND/$D/dir -a -L $BACKEND/$D/link ] && break
+	sleep 1
+done
+[ -d $BACKEND/$D/dir ] || st=1
+[ "$(readlink $BACKEND/$D/link)" = target ] || st=1
+[ $(cat $BACKEND/$D/log) = base ] || st=1
+[ ! -e $BACKEND/$D/t-12:30 ] || st=1
 
 chfsctl -h hosts $OPT stop
 chfsctl -h hosts clean

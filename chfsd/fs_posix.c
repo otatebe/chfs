@@ -809,35 +809,78 @@ static int num_dirty;
 /* maximum number of directories nftw() keeps open */
 #define ENQ_DIRTY_NOPENFD	16
 
-/* enqueues a dirty chunk or directory.  key is "key" or "key:index" */
+/*
+ * returns 1 if s is a chunk index added by key_to_path(), which does not
+ * have leading zeros and is not 0.  A file name such as "log:x" and
+ * "12:30:01" is not a chunk, although "log:30" cannot be distinguished
+ */
+static int
+is_chunk_index(const char *s)
+{
+	return (*s != '\0' && *s != '0' && s[strspn(s, "0123456789")] == '\0');
+}
+
+/*
+ * returns 1 if a directory or a symlink should be created in the backend.
+ * It does not have the dirty flag, so the backend is checked
+ */
+static int
+is_missing_in_backend(const char *key)
+{
+	char *dst = path_backend(key);
+	struct stat sb;
+	int r;
+
+	if (dst == NULL)
+		return (0);
+	r = lstat(dst, &sb) == -1 && errno == ENOENT;
+	free(dst);
+	return (r);
+}
+
+/*
+ * enqueues a dirty chunk, or a directory or a symlink that is not in the
+ * backend.  The name of a chunk is "key" or "key:index"
+ */
 static int
 enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 {
 	char *key, *c;
 	size_t size, key_size;
-	int16_t flags;
+	int16_t flags = 0;
+	int r;
 
-	if (ftw->level == 0 || (type != FTW_F && type != FTW_D))
+	if (ftw->level == 0 ||
+		(type != FTW_F && type != FTW_D && type != FTW_SL))
 		return (0);
-	if (get_metadata(path, &size, &flags) <= 0 ||
-		!(flags & CHFS_FS_DIRTY))
+	/* a symlink does not have the metadata */
+	r = type == FTW_SL ? 0 : get_metadata(path, &size, &flags);
+	if (type == FTW_F && (r <= 0 || !(flags & CHFS_FS_DIRTY)))
+		return (0);
+	/* a parent directory created for a cached file */
+	if (type == FTW_D && r > 0 && (flags & CHFS_FS_CACHE))
 		return (0);
 	key = strdup(path + ENQ_DIRTY_TOP_LEN);
 	if (key == NULL)
 		return (0);
 	key_size = strlen(key) + 1;
-	c = strrchr(key + ftw->base - ENQ_DIRTY_TOP_LEN, ':');
-	if (c != NULL)
-		*c = '\0';
+	if (type == FTW_F) {
+		c = strrchr(key + ftw->base - ENQ_DIRTY_TOP_LEN, ':');
+		if (c != NULL && is_chunk_index(c + 1))
+			*c = '\0';
+	} else if (!is_missing_in_backend(key))
+		goto free_key;
 	fs_inode_flush_enq(key, key_size);
-	free(key);
 	++num_dirty;
+free_key:
+	free(key);
 	return (0);
 }
 
 /*
- * enqueues dirty chunks and directories in the scratch directory left by
- * the previous execution, so that they are flushed.  It returns the number
+ * enqueues dirty chunks, directories and symlinks in the scratch directory
+ * left by the previous execution, so that they are flushed.  It returns the
+ * number
  */
 int
 fs_inode_flush_enq_dirty(void)
