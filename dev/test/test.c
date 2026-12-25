@@ -433,6 +433,67 @@ test_getdents(char *d)
 	puts("done");
 }
 
+#define COLON_FILE	"test-colon"
+#define COLON_CHUNK	64
+#define COLON_NUM	40
+
+static int
+colon_filler(void *buf, const char *name, const struct stat *st, off_t off)
+{
+	static const char prefix[] = COLON_FILE ":";
+	int i;
+
+	if (strncmp(name, prefix, sizeof(prefix) - 1) == 0) {
+		i = atoi(name + sizeof(prefix) - 1);
+		assert(i > 0 && i < COLON_NUM);
+		((char *)buf)[i] = 1;
+	}
+	return (0);
+}
+
+/* chunk i of COLON_FILE and a file COLON_FILE:i should be different */
+static void
+test_colon(void)
+{
+	char buf[COLON_CHUNK * COLON_NUM], rbuf[sizeof buf];
+	char found[COLON_NUM] = { 0 }, name[64];
+	struct stat st;
+	int fd, i;
+
+	printf("test_colon: ");
+	fflush(stdout);
+	for (i = 0; i < sizeof buf; ++i)
+		buf[i] = 'a' + i % 26;
+	fd = chfs_create_chunk_size(COLON_FILE, O_RDWR, 0644, COLON_CHUNK);
+	assert(fd >= 0);
+	assert(chfs_pwrite(fd, buf, sizeof buf, 0) == sizeof buf);
+	_(chfs_close(fd));
+	for (i = 1; i < COLON_NUM; ++i) {
+		snprintf(name, sizeof name, "%s:%d", COLON_FILE, i);
+		fd = chfs_create(name, O_WRONLY, 0644);
+		assert(fd >= 0);
+		assert(chfs_pwrite(fd, "XY", 2, 0) == 2);
+		_(chfs_close(fd));
+	}
+	fd = chfs_open(COLON_FILE, O_RDONLY);
+	assert(fd >= 0);
+	assert(chfs_pread(fd, rbuf, sizeof rbuf, 0) == sizeof rbuf);
+	_(chfs_close(fd));
+	assert(memcmp(buf, rbuf, sizeof buf) == 0);
+	_(chfs_readdir(".", found, colon_filler));
+	for (i = 1; i < COLON_NUM; ++i)
+		assert(found[i]);
+
+	_(chfs_unlink(COLON_FILE));
+	for (i = 1; i < COLON_NUM; ++i) {
+		snprintf(name, sizeof name, "%s:%d", COLON_FILE, i);
+		_(chfs_stat(name, &st));
+		assert(st.st_size == 2);
+		_(chfs_unlink(name));
+	}
+	puts("done");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -477,6 +538,7 @@ main(int argc, char *argv[])
 	chfs_set_async_access(0);
 	test_getdents("a");
 	test_many_fds("a");
+	test_colon();
 
 	_(chfs_term());
 }
