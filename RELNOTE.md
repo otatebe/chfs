@@ -1,3 +1,33 @@
+# Release note for CHFS/Cache 3.2.0 (2026/12/25)
+
+## New API
+- chfs_fork_prepare(), chfs_fork_parent(), chfs_fork_child() and chfs_fork_cancel() - support fork
+- chfs_exec_prepare() and chfs_exec_cancel() - support exec
+- chfs_exec_shared_fd(), chfs_exec_set_shared_fd(), chfs_fd_export() and chfs_fd_import() - inherit file descriptors of CHFS by exec
+
+## Updated features
+- the file position of a regular file is shared by the parent and the child after fork
+- the child of fork by a thread other than the one that called chfs_init() can call exec.  Its access to CHFS fails, e.g., chfs_write() fails by EIO
+- write-back errors of the buffered data are reported by EIO at chfs_fsync(), chfs_close() and chfs_write().  chfuse and chstagein also report them
+- chfsd - -a option to use shared memory within a node (Mercury auto_sm)
+- chfsd, chfsctl - the default protocol is tcp instead of sockets
+- local errors are not reported as ENOTCONN.  A memory registration failure is reported as EIO, and no memory as ENOMEM
+- the standard input, output and error closed at chfs_init() are opened to /dev/null so that they are not reused by Mercury
+- install-chfs.sh shows the configuration of CHFS
+
+## Bug fixes
+- (chfsd) data written during the flush may not be flushed to the backend
+- (chfsd) double free of the margo instance at shutdown
+- (chfsd) a CPU core is consumed while waiting for the heartbeat
+- (libchfs) use-after-free when the file descriptor table is expanded
+- (libchfs) chfs_linux_getdents64() returns wrong entries
+- (libchfs) chfs_close() and chfs_fsync() crash with an invalid file descriptor
+- (libchfs) buffered data is not visible to large reads, chfs_fstat(), chfs_seek() with SEEK_END and chfs_ftruncate()
+- (libchfs) chfs_seek() with SEEK_END is wrong when the file position is beyond the end of the file
+- (libchfs) all servers are removed one by one when a bulk handle cannot be created
+- (libchfs) crash when kv_byte_t cannot be allocated in decoding, and in chfs_sync() when there is no server
+- (libchfs) the RPC handle leaks when margo_iforward() fails
+
 # Release note for CHFS/Cache 3.1.2 (2026/10/23)
 
 ## Updated features
@@ -9,7 +39,7 @@
 # Release note for CHFS/Cache 3.1.1 (2026/9/9)
 
 ## Updated features
-- chfsd - -wrapper option to specify an execution wrapper.  chfsd-sirius is an example for the SIRIUS (PACS12.0) Supercomputer at University of Tsukuba
+- chfsctl - -wrapper option to specify an execution wrapper of chfsd.  chfsd-sirius is an example for the SIRIUS (PACS12.0) Supercomputer at University of Tsukuba
 - change the default value of CHFS_BUF_SIZE to the file's chunk size to improve performance
 - keep mtime of cached data
 - support writing unaligned data without reading it first

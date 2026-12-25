@@ -83,6 +83,9 @@ chfsctl - manage CHFS servers
 -NUMACTL options
 : specifies options for numactl.
 
+-wrapper chfsd_wrapper
+: executes chfsd_wrapper in the directory of chfsd instead of chfsd.  It is a script that executes chfsd with the arguments given by chfsctl, e.g., chfsd-sirius for the SIRIUS (PACS12.0) Supercomputer at University of Tsukuba.
+
 # EXAMPLES
 Here is an example to execute chfsd on host listed in hostfile, which utilizes the devdax device /dev/dax0.0.  /back/end/dir is a target directory to be cached from and flushed to automatically on the backend file system.  It is mounted at /tmp/chfs on every node.
 
