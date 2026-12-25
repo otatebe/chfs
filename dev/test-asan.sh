@@ -46,6 +46,9 @@ sh ./test-flush-error.sh
 # writes during the flush
 sh ./test-flush-race.sh
 
+# failed flushes, and dirty data left at stop
+sh ./test-flush-retry.sh
+
 (cd test && make clean)
 rm -f $DATA $BACKEND/asan-*
 

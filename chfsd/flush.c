@@ -2,8 +2,11 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <abt.h>
+#include "kv_err.h"
 #include "fs_hook.h"
 #include "fs.h"
 #include "key.h"
@@ -17,7 +20,12 @@ struct entry {
 	struct entry *next;
 	void *key;
 	size_t size;
+	int retry;		/* number of retries */
+	struct timespec due;	/* time to retry */
 };
+
+/* a failed flush is retried after 1, 2, 4, ... seconds, up to 60 seconds */
+#define RETRY_INTERVAL_MAX	60
 
 static ABT_mutex_memory mutex_mem = ABT_MUTEX_INITIALIZER;
 static ABT_cond_memory notempty_cond_mem = ABT_COND_INITIALIZER;
@@ -30,6 +38,10 @@ static struct fs_flush_list {
 } flush_list = {
 	NULL, &flush_list.head
 };
+
+/* entries waiting for a retry, which are not ordered */
+static struct entry *retry_list = NULL;
+static int num_retry = 0;
 
 static int
 get_num_threads(void)
@@ -103,6 +115,7 @@ fs_inode_flush_enq(void *key, size_t size)
 	}
 	memcpy(e->key, key, size);
 	e->size = size;
+	e->retry = 0;
 
 	ABT_mutex_lock(mutex);
 	if (flush_list.head == NULL ||
@@ -125,6 +138,68 @@ fs_inode_flush_enq(void *key, size_t size)
 
 static int num_deq_wait = 0;
 
+static int
+timespec_le(const struct timespec *t1, const struct timespec *t2)
+{
+	return (t1->tv_sec < t2->tv_sec ||
+		(t1->tv_sec == t2->tv_sec && t1->tv_nsec <= t2->tv_nsec));
+}
+
+/*
+ * removes an entry from retry_list that is due, or any entry when stop is
+ * requested.  It should be called with the mutex locked
+ */
+static struct entry *
+retry_list_deq(void)
+{
+	struct entry **prev, *e;
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	for (prev = &retry_list; (e = *prev) != NULL; prev = &e->next) {
+		if (stop_requested || timespec_le(&e->due, &now)) {
+			*prev = e->next;
+			e->next = NULL;
+			--num_retry;
+			return (e);
+		}
+	}
+	return (NULL);
+}
+
+/*
+ * moves entries due from retry_list to flush_list every second.
+ * ABT_cond_timedwait() is not used since it polls
+ */
+static void *
+retry_thread(void *a)
+{
+	struct entry *e;
+	int moved;
+	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&mutex_mem);
+	ABT_cond notempty_cond =
+		ABT_COND_MEMORY_GET_HANDLE(&notempty_cond_mem);
+
+	while (1) {
+		sleep(1);
+		ABT_mutex_lock(mutex);
+		if (stop_requested) {
+			ABT_mutex_unlock(mutex);
+			break;
+		}
+		moved = 0;
+		while ((e = retry_list_deq()) != NULL) {
+			*flush_list.tail = e;
+			flush_list.tail = &e->next;
+			++moved;
+		}
+		if (moved > 0)
+			ABT_cond_broadcast(notempty_cond);
+		ABT_mutex_unlock(mutex);
+	}
+	return (NULL);
+}
+
 static struct entry *
 fs_inode_flush_deq(void)
 {
@@ -142,7 +217,10 @@ fs_inode_flush_deq(void)
 		ABT_cond_wait(notempty_cond, mutex);
 		--num_deq_wait;
 	}
-	if (flush_list.head) {
+	/* when stop is requested, entries to retry are tried once more */
+	if (flush_list.head == NULL && stop_requested)
+		e = retry_list_deq();
+	else if (flush_list.head) {
 		e = flush_list.head;
 		flush_list.head = e->next;
 	}
@@ -153,9 +231,65 @@ fs_inode_flush_deq(void)
 	return (e);
 }
 
+/*
+ * a failed flush is retried later, since the chunk stays dirty, and the
+ * data is lost when it is removed from the scratch directory.  When stop is
+ * requested, it is tried once more, and then left dirty
+ */
+static int
+fs_inode_flush_retry(struct entry *e, int err)
+{
+	struct entry *r = NULL;
+	int interval, stop;
+	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&mutex_mem);
+	static const char diag[] = "flush";
+
+	switch (err) {
+	case KV_SUCCESS:
+	case KV_ERR_NO_ENTRY:		/* removed */
+	case KV_ERR_EXIST:		/* symlink exists in the backend */
+	case KV_ERR_NO_BACKEND_PATH:	/* no backend */
+	case KV_ERR_NOT_SUPPORTED:
+		return (0);
+	}
+	interval = e->retry < 6 ? 1 << e->retry : RETRY_INTERVAL_MAX;
+
+	ABT_mutex_lock(mutex);
+	stop = stop_requested && e->retry > 0;
+	if (!stop)
+		for (r = retry_list; r != NULL; r = r->next)
+			if (eq_entry(r, e))
+				break;
+	if (r != NULL) {
+		/* the same chunk is already to be retried */
+		ABT_mutex_unlock(mutex);
+		return (0);
+	}
+	if (!stop) {
+		++e->retry;
+		clock_gettime(CLOCK_MONOTONIC, &e->due);
+		e->due.tv_sec += interval;
+		e->next = retry_list;
+		retry_list = e;
+		++num_retry;
+	}
+	ABT_mutex_unlock(mutex);
+
+	if (stop) {
+		log_error("%s: %s:%d: %s, left dirty", diag, (char *)e->key,
+			key_index(e->key, e->size), kv_err_string(err));
+		return (0);
+	}
+	log_notice("%s: %s:%d: %s, retry %d in %d seconds", diag,
+		(char *)e->key, key_index(e->key, e->size), kv_err_string(err),
+		e->retry, interval);
+	return (1);
+}
+
 void
 fs_inode_flush_sync(void)
 {
+	int n;
 	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&mutex_mem);
 	ABT_cond sync_cond = ABT_COND_MEMORY_GET_HANDLE(&sync_cond_mem);
 
@@ -166,8 +300,12 @@ fs_inode_flush_sync(void)
 	ABT_mutex_lock(mutex);
 	while (num_deq_wait < num_threads && !stop_requested)
 		ABT_cond_wait(sync_cond, mutex);
+	/* does not wait for retries */
+	n = num_retry;
 	ABT_mutex_unlock(mutex);
 	fs_server_rpc_wait_enable();
+	if (n > 0)
+		log_notice("fs_inode_flush_sync: %d chunks to retry flush", n);
 }
 
 void
@@ -248,7 +386,8 @@ flush_thread(void *a)
 			break;
 		if (fs_server_get_rpc_last_interval() >= 0)
 			fs_server_rpc_wait();
-		fs_inode_flush(e->key, e->size);
+		if (fs_inode_flush_retry(e, fs_inode_flush(e->key, e->size)))
+			continue;
 		free(e->key);
 		free(e);
 	}
@@ -262,6 +401,10 @@ fs_inode_flush_thread_start(int nthreads)
 	pthread_t th;
 
 	set_num_threads(nthreads);
+	if (nthreads > 0) {
+		pthread_create(&th, NULL, retry_thread, NULL);
+		pthread_detach(th);
+	}
 	for (; nthreads > 0; --nthreads) {
 		pthread_create(&th, NULL, flush_thread, NULL);
 		pthread_detach(th);

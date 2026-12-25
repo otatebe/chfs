@@ -430,6 +430,33 @@ flush_end(void *key, size_t key_size, const char *dst, int r,
 		log_error("%s: %s: %s", diag, dst, kv_err_string(r));
 }
 
+static int
+enq_dirty(const char *key, size_t key_size, const char *value,
+	size_t value_size, void *arg)
+{
+	const struct inode *inode = (const struct inode *)value;
+	int *num_dirty = arg;
+
+	if (value_size >= sizeof(*inode) && (inode->flags & CHFS_FS_DIRTY)) {
+		fs_inode_flush_enq((void *)key, key_size);
+		++*num_dirty;
+	}
+	return (0);
+}
+
+/*
+ * enqueues dirty chunks and directories left by the previous execution, so
+ * that they are flushed.  It returns the number
+ */
+int
+fs_inode_flush_enq_dirty(void)
+{
+	int num_dirty = 0;
+
+	kv_get_all_cb(enq_dirty, &num_dirty);
+	return (num_dirty);
+}
+
 int
 fs_inode_flush(void *key, size_t key_size)
 {
@@ -467,8 +494,11 @@ fs_inode_flush(void *key, size_t key_size)
 		 */
 		write_count = kv_lock_flush_start(key, key_size, diag);
 		r = kv_get_cb(key, key_size, flush_cb, arg);
-		if (r == KV_SUCCESS && arg->flushed)
+		if (r == KV_SUCCESS && arg->flushed) {
 			flush_end(key, key_size, dst, arg->r, write_count);
+			/* the error of the backend is retried */
+			r = arg->r;
+		}
 		kv_flush_end(key, key_size);
 		free(arg);
 	}

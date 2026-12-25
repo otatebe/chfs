@@ -1,3 +1,4 @@
+#define _GNU_SOURCE	/* nftw */
 #include "config.h"
 
 #include <sys/stat.h>
@@ -7,6 +8,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <time.h>
 #include <errno.h>
 #include <margo.h>
@@ -797,6 +799,47 @@ fs_inode_unlink_chunk_all(char *path, int i)
 		p[len] = '\0';
 	}
 	return (0);
+}
+
+static int num_dirty;
+
+/* enqueues a dirty chunk or directory.  path is "./key" or "./key:index" */
+static int
+enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
+{
+	char *key, *c;
+	size_t size, key_size;
+	int16_t flags;
+
+	if (ftw->level == 0 || (type != FTW_F && type != FTW_D))
+		return (0);
+	if (get_metadata(path, &size, &flags) <= 0 ||
+		!(flags & CHFS_FS_DIRTY))
+		return (0);
+	key = strdup(path + 2);
+	if (key == NULL)
+		return (0);
+	key_size = strlen(key) + 1;
+	c = strrchr(key + ftw->base - 2, ':');
+	if (c != NULL)
+		*c = '\0';
+	fs_inode_flush_enq(key, key_size);
+	free(key);
+	++num_dirty;
+	return (0);
+}
+
+/*
+ * enqueues dirty chunks and directories in the scratch directory left by
+ * the previous execution, so that they are flushed.  It returns the number
+ */
+int
+fs_inode_flush_enq_dirty(void)
+{
+	num_dirty = 0;
+	if (nftw(".", enq_dirty, 16, FTW_PHYS) == -1)
+		log_error("fs_inode_flush_enq_dirty: %s", strerror(errno));
+	return (num_dirty);
 }
 
 int
