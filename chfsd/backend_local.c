@@ -120,7 +120,7 @@ struct old_entry {
 	char path[];
 };
 
-#define OLD_TABLE_SIZE	1021
+#define OLD_TABLE_SIZE	65521
 #define OLD_HASH_SEED	1234
 
 static struct old_entry *old_table[OLD_TABLE_SIZE];
