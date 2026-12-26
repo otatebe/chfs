@@ -38,9 +38,6 @@
  * longer than the flush interval of chfsd, the flush enqueued by op is also
  * held by another flush thread, and the two flushes of the chunk run
  * concurrently.
- *
- * The backend file is not truncated by truncate and create, so the backend
- * keeps 'B' with them.
  */
 
 #define FILE_NAME	"flush-race"
@@ -311,8 +308,7 @@ main(int argc, char *argv[])
 	alarm(TIMEOUT);
 	chfs_sync();
 	alarm(0);
-	/* the backend file is not truncated */
-	c = read_backend(path, CHUNK_SIZE);
+	c = read_backend(path, size);
 	cc = read_chfs(name, size);
 	chfs_unlink(name);
 	if (strcmp(op, "collision") == 0) {
@@ -329,8 +325,7 @@ main(int argc, char *argv[])
 		printf(", other backend: %c, other CHFS: %c",
 			oc == -1 ? '?' : oc, occ == -1 ? '?' : occ);
 	printf("\n");
-	/* the backend has 'C' for write, and 'B' for others */
-	if (c != (ec == 'C' ? 'C' : 'B') || cc != ec ||
+	if (c != ec || cc != ec ||
 		(strcmp(op, "collision") == 0 && (oc != 'C' || occ != 'C'))) {
 		puts("FAIL");
 		return (1);
