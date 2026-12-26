@@ -149,6 +149,8 @@ When using CHFS-zpoline, CHFS is virtually mounted on /chfs, or / when specifyin
 % LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 ```
 
+A file opened with O_APPEND, e.g., by `>>` of a shell, is appended from the end of the file at open.  Since the file position is not set at each write, data may be overwritten when several processes that open the file separately append to it at the same time, and a write after lseek or read does not append.
+
 For fork, exec and limitations, see [README of CHFS-zpoline](https://github.com/otatebe/chfs-zpoline).
 
 ## CHFS commands
