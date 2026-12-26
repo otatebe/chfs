@@ -494,6 +494,34 @@ test_create_flags(void)
 	puts("done");
 }
 
+/* all members are set, and st_dev and st_ino are the same at each stat */
+static void
+test_stat(void)
+{
+	struct stat st1, st2;
+	char f[64];
+	int fd;
+
+	printf("test_stat: ");
+	fflush(stdout);
+	snprintf(f, sizeof f, "test-stat-%d", (int)getpid());
+	fd = chfs_create(f, O_WRONLY | O_CREAT, 0644);
+	assert(fd >= 0);
+	memset(&st1, 0x55, sizeof st1);
+	memset(&st2, 0xaa, sizeof st2);
+	_(chfs_stat(f, &st1));
+	_(chfs_fstat(fd, &st2));
+	assert(st1.st_dev == st2.st_dev);
+	assert(st1.st_ino == st2.st_ino);
+	assert(st1.st_rdev == st2.st_rdev);
+	assert(st1.st_atime == st2.st_atime);
+	_(chfs_close(fd));
+	_(chfs_unlink(f));
+	_(chfs_stat("/", &st2));
+	assert(st1.st_dev == st2.st_dev);
+	puts("done");
+}
+
 #define APPEND_CHUNK	64
 #define APPEND_NUM	10
 #define APPEND_SIZE	(APPEND_CHUNK * APPEND_NUM)
@@ -657,6 +685,7 @@ main(int argc, char *argv[])
 	test_many_fds("a");
 	test_colon();
 	test_create_flags();
+	test_stat();
 	test_append();
 
 	_(chfs_term());
