@@ -87,6 +87,36 @@ fs_server_term()
 	margo_finalize(env.mid);
 }
 
+/*
+ * creates an inode.  With CHFS_S_EXCL, it fails if the inode exists in CHFS
+ * or in the backend.  The lock is recursive, and is also taken by
+ * fs_inode_create(), so only one of concurrent creates succeeds
+ */
+static int
+inode_create_local(fs_create_in_t *in)
+{
+	struct fs_stat sb;
+	int excl = (in->mode & CHFS_S_EXCL) != 0, err = KV_ERR_NO_ENTRY;
+	static const char diag[] = "inode_create_local";
+
+	if (excl) {
+		kv_lock(in->key.v, in->key.s, diag, in->value.s, 0);
+		err = fs_inode_stat(in->key.v, in->key.s, 1, &sb);
+		if (err == KV_ERR_NO_ENTRY)
+			err = backend_stat(in->key.v, in->key.s,
+				in->chunk_size, 1, &sb);
+		if (err == KV_SUCCESS)
+			err = KV_ERR_EXIST;
+	}
+	if (err == KV_ERR_NO_ENTRY || err == KV_ERR_NO_BACKEND_PATH)
+		err = fs_inode_create(in->key.v, in->key.s, in->uid, in->gid,
+			in->mode & ~CHFS_S_EXCL, in->chunk_size, in->value.v,
+			in->value.s);
+	if (excl)
+		kv_unlock(in->key.v, in->key.s);
+	return (err);
+}
+
 static void
 inode_create(hg_handle_t h)
 {
@@ -118,10 +148,9 @@ inode_create(hg_handle_t h)
 			err = KV_ERR_SERVER_DOWN;
 		}
 	} else
-		err = fs_inode_create(in.key.v, in.key.s, in.uid, in.gid,
-			in.mode, in.chunk_size, in.value.v, in.value.s);
+		err = inode_create_local(&in);
 	free(target);
-	if (err != KV_SUCCESS)
+	if (err != KV_SUCCESS && err != KV_ERR_EXIST)
 		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
 				kv_err_string(err));
 

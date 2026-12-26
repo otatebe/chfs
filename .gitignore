@@ -32,6 +32,7 @@ dev/test/test
 dev/test/flush_error
 dev/test/flush_race
 dev/test/no_space_nobackend
+dev/test/create_race
 
 ## spack
 removed_la_files.txt

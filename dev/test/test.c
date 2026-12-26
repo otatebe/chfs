@@ -433,6 +433,67 @@ test_getdents(char *d)
 	puts("done");
 }
 
+static void
+check_file(const char *f, const char *content)
+{
+	char buf[32];
+	int fd, len = strlen(content);
+
+	fd = chfs_open(f, O_RDONLY);
+	assert(fd >= 0);
+	assert(chfs_pread(fd, buf, sizeof buf, 0) == len);
+	assert(memcmp(buf, content, len) == 0);
+	_(chfs_close(fd));
+}
+
+/* O_CREAT, O_EXCL and O_TRUNC of chfs_create() */
+static void
+test_create_flags(void)
+{
+	static const char data[] = "0123456789";
+	char f[64];
+	int fd;
+
+	printf("test_create_flags: ");
+	fflush(stdout);
+	/* a file flushed by a previous run may be in the backend */
+	snprintf(f, sizeof f, "test-create-%d", (int)getpid());
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	assert(fd >= 0);
+	assert(chfs_pwrite(fd, data, strlen(data), 0) == strlen(data));
+	_(chfs_close(fd));
+
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	assert(fd == -1 && errno == EEXIST);
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644);
+	assert(fd == -1 && errno == EEXIST);
+	check_file(f, data);
+	fd = chfs_create(f, O_WRONLY | O_CREAT, 0644);
+	assert(fd >= 0);
+	_(chfs_close(fd));
+	check_file(f, data);
+
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	assert(fd >= 0);
+	assert(chfs_pwrite(fd, "x", 1, 0) == 1);
+	_(chfs_close(fd));
+	check_file(f, "x");
+	/* without O_CREAT, it is truncated for compatibility */
+	fd = chfs_create(f, O_WRONLY, 0644);
+	assert(fd >= 0);
+	_(chfs_close(fd));
+	check_file(f, "");
+	_(chfs_unlink(f));
+
+	_(chfs_mkdir(f, 0755));
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	assert(fd == -1 && errno == EEXIST);
+	fd = chfs_create(f, O_WRONLY | O_CREAT, 0644);
+	assert(fd == -1 && errno == EISDIR);
+	_(chfs_rmdir(f));
+	puts("done");
+}
+
 #define COLON_FILE	"test-colon"
 #define COLON_CHUNK	64
 #define COLON_NUM	40
@@ -539,6 +600,7 @@ main(int argc, char *argv[])
 	test_getdents("a");
 	test_many_fds("a");
 	test_colon();
+	test_create_flags();
 
 	_(chfs_term());
 }

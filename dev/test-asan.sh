@@ -25,6 +25,7 @@ export LSAN_OPTIONS="suppressions=$PWD/lsan.supp:print_suppressions=0"
 
 # regression test
 test/test
+test/create_race
 
 # stagein
 (cd $BACKEND && chstagein README && mv README README.bak &&
@@ -50,7 +51,7 @@ sh ./test-flush-race.sh
 sh ./test-flush-retry.sh
 
 (cd test && make clean)
-rm -f $DATA $BACKEND/asan-*
+rm -f $DATA $BACKEND/asan-* $BACKEND/test-*
 
 # reports of AddressSanitizer
 if [ -n "$(ls $REPORT)" ]; then
