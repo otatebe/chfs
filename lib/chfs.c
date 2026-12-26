@@ -2728,10 +2728,17 @@ chfs_readlink(const char *path, char *buf, size_t size)
 	return (s);
 }
 
+/*
+ * st_dev of all files, "CHFS" in ASCII.  It should be the same at each stat,
+ * since a program such as cp identifies a file by st_dev and st_ino
+ */
+#define CHFS_ST_DEV	0x43484653
+
 static void
 root_stat(struct stat *st)
 {
 	memset(st, 0, sizeof(*st));
+	st->st_dev = CHFS_ST_DEV;
 	st->st_mode = S_IFDIR | 0755;
 	st->st_ino = 2;
 }
@@ -2769,6 +2776,8 @@ chfs_stat_internal(char *p, uint32_t flag, struct stat *st)
 		errno = save_errno;
 		return (-1);
 	}
+	memset(st, 0, sizeof(*st));
+	st->st_dev = CHFS_ST_DEV;
 	st->st_mode = MODE_MASK(sb.mode);
 	st->st_uid = sb.uid;
 	st->st_gid = sb.gid;
