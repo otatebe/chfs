@@ -62,6 +62,10 @@ printf 0123456789 > $BACKEND/test-trunc2
 $CFS sh -c "echo ab > $APATH/test-trunc2"
 [ "$($CFS cat $APATH/test-trunc2)" = ab ]
 
+# copy from CHFS
+$CFS cp $APATH/test-partial $BACKEND/test-cp
+$CFS cmp $APATH/test-partial $BACKEND/test-cp
+
 # append to a new file, and to a file of several chunks only in the backend
 $CFS sh -c "echo 1 > $APATH/test-append; echo 2 >> $APATH/test-append"
 $CFS sh -c "echo 3 >> $APATH/test-append"
