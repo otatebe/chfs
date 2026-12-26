@@ -17,6 +17,7 @@ trap 'rm -f $BACKEND/test-*' 0 1 2 15
 
 # regression test
 test/test
+test/create_race
 
 # stagein
 (cd $BACKEND && chstagein README && mv README README.bak &&
@@ -44,6 +45,14 @@ for f in test-partial test-partial.exp; do
 		conv=notrunc,nocreat 2> /dev/null
 done
 $CFS cmp $APATH/test-partial $BACKEND/test-partial.exp
+
+# O_CREAT and O_EXCL of a file only in the backend
+printf 0123456789 > $BACKEND/test-creat
+printf X | $CFS dd of=$APATH/test-creat bs=1 seek=3 conv=notrunc 2> /dev/null
+[ "$($CFS cat $APATH/test-creat)" = 012X456789 ]
+printf 0123456789 > $BACKEND/test-excl
+if printf X | $CFS dd of=$APATH/test-excl conv=excl 2> /dev/null; then false; fi
+[ "$($CFS cat $APATH/test-excl)" = 0123456789 ]
 
 # chfind
 chfind $APATH

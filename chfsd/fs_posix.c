@@ -419,12 +419,16 @@ fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
 	int r;
 	static const char diag[] = "fs_inode_create";
 
-	if (path_backend_root())
-		kv_lock_write(key, key_size, diag, size, 0);
+	/*
+	 * locks also without the backend.  Otherwise, a create without
+	 * CHFS_S_EXCL runs between the check and the create of an exclusive
+	 * create, which truncates the new file, or sees it without the
+	 * metadata
+	 */
+	kv_lock_write(key, key_size, diag, size, 0);
 	r = fs_inode_create_unlocked(key, key_size, uid, gid, emode,
 		chunk_size, buf, size);
-	if (path_backend_root())
-		kv_unlock(key, key_size);
+	kv_unlock(key, key_size);
 	return (r);
 }
 

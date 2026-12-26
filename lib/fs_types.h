@@ -122,3 +122,6 @@ typedef struct {
 /* also defined in chfs.h */
 #define CHFS_O_CACHE		(1 << 28) /* CHFS_FS_CACHE << FLAGS_SHIFT */
 #define CHFS_S_IFREP		(4 << 28)
+
+/* in the mode of the create RPC.  It fails if the file exists */
+#define CHFS_S_EXCL		(1U << 31)

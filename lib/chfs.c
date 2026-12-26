@@ -1412,9 +1412,9 @@ chfs_rpc_inode_stat(void *key, size_t key_size, size_t chunk_size,
 	return (ret);
 }
 
-int
-chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
-	int chunk_size)
+static int
+create_chunk_size(const char *path, int32_t flags, mode_t mode,
+	int chunk_size, int excl)
 {
 	char *p = canonical_fullpath(path);
 	hg_return_t ret;
@@ -1437,7 +1437,8 @@ chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
 		errno = ENOMEM;
 		return (-1);
 	}
-	ret = chfs_rpc_inode_create(p, strlen(p) + 1, emode, chunk_size, &err);
+	ret = chfs_rpc_inode_create(p, strlen(p) + 1,
+		emode | (excl ? CHFS_S_EXCL : 0), chunk_size, &err);
 	log_info("%s: path=%s fd=%d", diag, p, fd);
 	free(p);
 	if (ret == HG_SUCCESS && (err == KV_SUCCESS || err == KV_ERR_NO_SPACE))
@@ -1446,6 +1447,31 @@ chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
 	clear_fd(fd);
 	chfs_set_errno(ret, err, diag);
 	return (-1);
+}
+
+#define CREATE_RETRY_MAX	10
+
+/*
+ * An existing file is truncated without O_CREAT for compatibility, and with
+ * O_CREAT|O_TRUNC.  With O_CREAT only, it is opened as it is.  With
+ * O_CREAT|O_EXCL, it fails by EEXIST
+ */
+int
+chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
+	int chunk_size)
+{
+	int excl, fd, i;
+
+	excl = (flags & O_CREAT) && ((flags & O_EXCL) || !(flags & O_TRUNC));
+	for (i = 0;; ++i) {
+		fd = create_chunk_size(path, flags, mode, chunk_size, excl);
+		if (fd >= 0 || !excl || (flags & O_EXCL) || errno != EEXIST)
+			return (fd);
+		fd = chfs_open(path, flags);
+		/* it may be removed after the create failed */
+		if (fd >= 0 || errno != ENOENT || i >= CREATE_RETRY_MAX)
+			return (fd);
+	}
 }
 
 int
