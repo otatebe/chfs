@@ -54,6 +54,14 @@ printf 0123456789 > $BACKEND/test-excl
 if printf X | $CFS dd of=$APATH/test-excl conv=excl 2> /dev/null; then false; fi
 [ "$($CFS cat $APATH/test-excl)" = 0123456789 ]
 
+# rewrite an existing file with shorter data
+$CFS sh -c "echo 0123456789 > $APATH/test-trunc; echo ab > $APATH/test-trunc"
+[ "$($CFS cat $APATH/test-trunc)" = ab ]
+# only in the backend
+printf 0123456789 > $BACKEND/test-trunc2
+$CFS sh -c "echo ab > $APATH/test-trunc2"
+[ "$($CFS cat $APATH/test-trunc2)" = ab ]
+
 # append to a new file, and to a file of several chunks only in the backend
 $CFS sh -c "echo 1 > $APATH/test-append; echo 2 >> $APATH/test-append"
 $CFS sh -c "echo 3 >> $APATH/test-append"
@@ -92,6 +100,9 @@ sh ./test-flush-error.sh
 
 # writes during the flush
 sh ./test-flush-race.sh
+
+# truncate and O_TRUNC of existing files
+sh ./test-trunc.sh
 
 # failed flushes, and dirty data left at stop
 sh ./test-flush-retry.sh

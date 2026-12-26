@@ -16,6 +16,8 @@
 #include "log.h"
 #include "fs_kv.h"
 #include "lock.h"
+#include "key.h"
+#include "backend_local.h"
 
 static struct inode *
 create_inode_all(uint32_t uid, uint32_t gid, uint32_t mode, size_t chunk_size,
@@ -179,23 +181,44 @@ fs_inode_update_size(char *key, size_t key_size, size_t size)
 	return (r);
 }
 
+/* flags are the current flags */
 static int
-fs_inode_dirty(char *key, size_t key_size, uint16_t flags)
+fs_inode_update_flags(char *key, size_t key_size, uint16_t flags, uint16_t new)
 {
 	size_t ss;
 	int r;
-	static const char diag[] = "fs_inode_dirty";
+	static const char diag[] = "fs_inode_update_flags";
 
-	if (flags & CHFS_FS_DIRTY)
+	if (flags == new)
 		return (KV_SUCCESS);
 
-	flags |= CHFS_FS_DIRTY;
-	ss = sizeof(flags);
-	r = kv_update(key, key_size, offsetof(struct inode, flags),
-		&flags, &ss);
+	ss = sizeof(new);
+	r = kv_update(key, key_size, offsetof(struct inode, flags), &new, &ss);
 	if (r != KV_SUCCESS)
 		log_error("%s: %s: %s", diag, key, kv_err_string(r));
 	return (r);
+}
+
+static int
+fs_inode_dirty(char *key, size_t key_size, uint16_t flags)
+{
+	return (fs_inode_update_flags(key, key_size, flags,
+		flags | CHFS_FS_DIRTY));
+}
+
+/* it should be called with the key locked */
+int
+fs_inode_clear_flags(char *key, size_t key_size, int16_t flags)
+{
+	struct inode inode;
+	size_t s = fs_msize;
+	int r;
+
+	r = kv_pget(key, key_size, 0, &inode, &s);
+	if (r != KV_SUCCESS)
+		return (r);
+	return (fs_inode_update_flags(key, key_size, inode.flags,
+		inode.flags & ~flags));
 }
 
 int
@@ -265,6 +288,7 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 {
 	struct inode inode;
 	size_t s = fs_msize;
+	uint16_t flags;
 	int r;
 	static const char diag[] = "fs_inode_truncate";
 
@@ -272,7 +296,8 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 	r = kv_pget(key, key_size, 0, &inode, &s);
 	if (r != KV_SUCCESS) {
 		kv_unlock(key, key_size);
-		log_error("%s: %s: %s", diag, key, kv_err_string(r));
+		if (r != KV_ERR_NO_ENTRY)
+			log_error("%s: %s: %s", diag, key, kv_err_string(r));
 		return (r);
 	}
 	if (inode.chunk_size < len || len < 0) {
@@ -281,17 +306,19 @@ fs_inode_truncate(char *key, size_t key_size, off_t len)
 		log_error("%s: %s: %s", diag, key, kv_err_string(r));
 		return (r);
 	}
-	if (inode.size != len) {
+	if (inode.size != len)
 		r = fs_inode_update_size(key, key_size, len);
-		if (r == KV_SUCCESS)
-			r = fs_inode_dirty(key, key_size, inode.flags);
-		kv_unlock(key, key_size);
-		if (r != KV_SUCCESS)
-			log_error("%s: %s: %s", diag, key, kv_err_string(r));
-		else
-			fs_inode_flush_enq(key, key_size);
-	} else
-		kv_unlock(key, key_size);
+	/* the backend file is truncated by the flush */
+	flags = inode.flags | CHFS_FS_DIRTY;
+	if (path_backend_root() && key_index(key, key_size) == 0)
+		flags |= CHFS_FS_TRUNC;
+	if (r == KV_SUCCESS)
+		r = fs_inode_update_flags(key, key_size, inode.flags, flags);
+	kv_unlock(key, key_size);
+	if (r != KV_SUCCESS)
+		log_error("%s: %s: %s", diag, key, kv_err_string(r));
+	else
+		fs_inode_flush_enq(key, key_size);
 	return (r);
 }
 
@@ -420,6 +447,8 @@ flush_end(void *key, size_t key_size, const char *dst, int r,
 	r = kv_pget(key, key_size, 0, &inode, &s);
 	if (r == KV_SUCCESS) {
 		flags = (inode.flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE;
+		if (key_index(key, key_size) > 0)
+			flags &= ~CHFS_FS_TRUNC;
 		s = sizeof(flags);
 		r = kv_update(key, key_size, offsetof(struct inode, flags),
 			&flags, &s);
@@ -480,6 +509,15 @@ fs_inode_flush(void *key, size_t key_size)
 		return (r);
 	}
 
+	/* the backend file is truncated by the server of chunk 0 */
+	if (index > 0) {
+		r = backend_truncate_pending(key, key_size);
+		if (r != KV_SUCCESS) {
+			free(dst);
+			return (r);
+		}
+	}
+
 	arg = malloc(sizeof(*arg));
 	if (arg == NULL)
 		r = KV_ERR_NO_MEMORY;
@@ -493,7 +531,10 @@ fs_inode_flush(void *key, size_t key_size)
 		 * updates of the key in pmemkv
 		 */
 		write_count = kv_lock_flush_start(key, key_size, diag);
-		r = kv_get_cb(key, key_size, flush_cb, arg);
+		if (index == 0)
+			r = backend_truncate_pending_local(key, key_size);
+		if (r == KV_SUCCESS)
+			r = kv_get_cb(key, key_size, flush_cb, arg);
 		if (r == KV_SUCCESS && arg->flushed) {
 			flush_end(key, key_size, dst, arg->r, write_count);
 			/* the error of the backend is retried */

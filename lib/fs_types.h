@@ -113,10 +113,25 @@ typedef struct {
 
 #define CHFS_FS_CACHE		1
 #define CHFS_FS_DIRTY		2
+/*
+ * chunk 0: the backend file has old data, and should be truncated to 0
+ * before any chunk is flushed.
+ * chunk 1 or later: written after that.  It is flushed after the backend file
+ * is truncated
+ */
+#define CHFS_FS_TRUNC		8
+
+/* in the index of the unlink_chunk_all RPC.  The backend file is truncated */
+#define CHFS_UNLINK_TRUNC	(1 << 30)
+
+/* flags of the stat RPC */
+#define CHFS_STAT_NOFOLLOW	1
+#define CHFS_STAT_NO_BACKEND	2	/* the backend is not looked up */
+#define CHFS_STAT_TRUNC_BACKEND	4	/* truncates the backend file before */
 
 #define FLAGS_SHIFT		28
 #define MODE_MASK(m)		((m) & ((1 << FLAGS_SHIFT) - 1))
-#define MODE_FLAGS(m, f)	((m) | (f) << FLAGS_SHIFT)
+#define MODE_FLAGS(m, f)	((m) | (uint32_t)(f) << FLAGS_SHIFT)
 #define FLAGS_FROM_MODE(m)	((m) >> FLAGS_SHIFT)
 
 /* also defined in chfs.h */
@@ -125,3 +140,8 @@ typedef struct {
 
 /* in the mode of the create RPC.  It fails if the file exists */
 #define CHFS_S_EXCL		(1U << 31)
+/*
+ * CHFS_FS_TRUNC << FLAGS_SHIFT.  It is set only by chfsd.  It is the same bit
+ * as CHFS_S_EXCL, which is only in the create RPC
+ */
+#define CHFS_S_TRUNC		(1U << 31)
