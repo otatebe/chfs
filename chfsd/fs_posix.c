@@ -420,8 +420,10 @@ fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
 	static const char diag[] = "fs_inode_create";
 
 	/*
-	 * locks also without the backend, since an exclusive create should
-	 * not see the file without the metadata
+	 * locks also without the backend.  Otherwise, a create without
+	 * CHFS_S_EXCL runs between the check and the create of an exclusive
+	 * create, which truncates the new file, or sees it without the
+	 * metadata
 	 */
 	kv_lock_write(key, key_size, diag, size, 0);
 	r = fs_inode_create_unlocked(key, key_size, uid, gid, emode,
