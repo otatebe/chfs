@@ -54,6 +54,16 @@ printf 0123456789 > $BACKEND/test-excl
 if printf X | $CFS dd of=$APATH/test-excl conv=excl 2> /dev/null; then false; fi
 [ "$($CFS cat $APATH/test-excl)" = 0123456789 ]
 
+# append to a new file, and to a file of several chunks only in the backend
+$CFS sh -c "echo 1 > $APATH/test-append; echo 2 >> $APATH/test-append"
+$CFS sh -c "echo 3 >> $APATH/test-append"
+[ "$($CFS cat $APATH/test-append | tr -d '\n')" = 123 ]
+head -c 200000 ~/chfs/configure > $BACKEND/test-append2
+cp $BACKEND/test-append2 $BACKEND/test-append2.exp
+echo append >> $BACKEND/test-append2.exp
+$CFS sh -c "echo append >> $APATH/test-append2"
+$CFS cmp $APATH/test-append2 $BACKEND/test-append2.exp
+
 # chfind
 chfind $APATH
 

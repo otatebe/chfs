@@ -1527,13 +1527,17 @@ static void root_stat(struct stat *st);
 #define O_PATH 0
 #endif
 
+/*
+ * With O_APPEND, the file position is set to the end of the file only at
+ * open.  Appends by the file descriptors opened separately are not atomic
+ */
 int
 chfs_open(const char *path, int32_t flags)
 {
 	char *p = canonical_fullpath(path);
 	struct fs_stat st;
 	hg_return_t ret;
-	int fd = -1, err;
+	int fd = -1, err, save_errno;
 	size_t psize;
 #ifdef CLIENT_CACHING
 	char *buf;
@@ -1582,6 +1586,14 @@ chfs_open(const char *path, int32_t flags)
 			return (-1);
 		}
 		fd = create_fd(p, MODE_MASK(st.mode), st.chunk_size);
+		if (fd >= 0 && (flags & O_APPEND) &&
+			S_ISREG(MODE_MASK(st.mode)) &&
+			chfs_seek(fd, 0, SEEK_END) < 0) {
+			save_errno = errno;
+			clear_fd(fd);
+			errno = save_errno;
+			fd = -1;
+		}
 	}
 	else
 		chfs_set_errno(ret, err, diag);
