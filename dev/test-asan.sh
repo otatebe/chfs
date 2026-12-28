@@ -47,7 +47,7 @@ sh ./test-flush-error.sh
 # writes during the flush
 sh ./test-flush-race.sh
 
-# truncate and O_TRUNC of existing files
+# O_TRUNC of existing files
 sh ./test-trunc.sh
 
 # failed flushes, and dirty data left at stop

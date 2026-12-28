@@ -1,5 +1,3 @@
-#include <sys/types.h>
-#include <sys/stat.h>
 #include <stdlib.h>
 #include <margo.h>
 #include "config.h"
@@ -98,7 +96,6 @@ static int
 inode_create_local(fs_create_in_t *in)
 {
 	struct fs_stat sb;
-	uint32_t mode = in->mode & ~CHFS_S_EXCL;
 	int excl = (in->mode & CHFS_S_EXCL) != 0, err = KV_ERR_NO_ENTRY;
 	static const char diag[] = "inode_create_local";
 
@@ -110,14 +107,11 @@ inode_create_local(fs_create_in_t *in)
 				in->chunk_size, 1, &sb);
 		if (err == KV_SUCCESS)
 			err = KV_ERR_EXIST;
-	} else if (S_ISREG(MODE_MASK(mode)) && !(mode & CHFS_O_CACHE) &&
-		path_backend_root()) {
-		/* an existing file is truncated */
-		mode |= CHFS_S_TRUNC;
 	}
 	if (err == KV_ERR_NO_ENTRY || err == KV_ERR_NO_BACKEND_PATH)
 		err = fs_inode_create(in->key.v, in->key.s, in->uid, in->gid,
-			mode, in->chunk_size, in->value.v, in->value.s);
+			in->mode & ~CHFS_S_EXCL, in->chunk_size, in->value.v,
+			in->value.s);
 	if (excl)
 		kv_unlock(in->key.v, in->key.s);
 	return (err);
@@ -187,7 +181,6 @@ inode_stat(hg_handle_t h)
 	fs_stat_out_t out;
 	char *target;
 	int index;
-	uint32_t flag;
 	static const char diag[] = "inode_stat RPC";
 
 	fs_server_rpc_begin((void *)inode_stat, diag);
@@ -211,18 +204,10 @@ inode_stat(hg_handle_t h)
 			out.err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
-		flag = in.flag & CHFS_STAT_NOFOLLOW;
-		out.err = KV_SUCCESS;
-		if ((in.flag & CHFS_STAT_TRUNC_BACKEND) && path_backend_root())
-			out.err = backend_truncate_pending_chunk0(in.key.v,
-				in.key.s);
-		if (out.err == KV_SUCCESS)
-			out.err = fs_inode_stat(in.key.v, in.key.s, flag, &sb);
-		if (out.err == KV_ERR_NO_ENTRY &&
-			!(in.flag & CHFS_STAT_NO_BACKEND) &&
-			!backend_is_old(in.key.v, in.key.s)) {
+		out.err = fs_inode_stat(in.key.v, in.key.s, in.flag, &sb);
+		if (out.err == KV_ERR_NO_ENTRY) {
 			out.err = backend_stat(in.key.v, in.key.s,
-					in.chunk_size, flag, &sb);
+					in.chunk_size, in.flag, &sb);
 			if (out.err == KV_ERR_NO_BACKEND_PATH)
 				out.err = KV_ERR_NO_ENTRY;
 		}
@@ -260,20 +245,16 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 {
 	struct fs_stat sb;
 	char *bdata;
-	int r, old_backend;
+	int r;
 	static const char diag[] = "fs_write";
 
-	old_backend = path_backend_root() && backend_is_old(key, key_size);
-	if (old_backend)
-		emode |= CHFS_S_TRUNC;
 	if (path_backend_root())
 		kv_lock_write(key, key_size, diag, *size, offset);
 	/*
 	 * a chunk only in the backend is read back unless the write covers
 	 * the whole chunk.  Otherwise, the rest of the chunk is hidden
 	 */
-	if (path_backend_root() && !old_backend &&
-		(offset > 0 || *size < chunk_size) &&
+	if (path_backend_root() && (offset > 0 || *size < chunk_size) &&
 		fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS) {
 		bdata = backend_read_cache_local(key, key_size, chunk_size,
 			NULL, NULL);
@@ -497,8 +478,7 @@ inode_read(hg_handle_t h)
 				in.offset);
 		out.err = fs_inode_read(in.key.v, in.key.s, out.value.v,
 			&out.value.s, in.offset);
-		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY &&
-			!backend_is_old(in.key.v, in.key.s)) {
+		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY) {
 			size_t cs;
 			char *bdata = backend_read_cache_local(
 				in.key.v, in.key.s, in.chunk_size, NULL, &cs);
@@ -602,8 +582,7 @@ inode_read_rdma(hg_handle_t h)
 				in.offset);
 		out.err = fs_inode_read(in.key.v, in.key.s, buf,
 			&out.value_size, in.offset);
-		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY &&
-			!backend_is_old(in.key.v, in.key.s)) {
+		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY) {
 			size_t cs;
 			char *bdata = backend_read_cache_local(
 				in.key.v, in.key.s, in.chunk_size, NULL, &cs);
@@ -776,25 +755,6 @@ destroy:
 }
 DEFINE_MARGO_RPC_HANDLER(inode_copy_rdma)
 
-/* truncates the backend file after len bytes of the chunk */
-static int
-backend_truncate_chunk(char *key, size_t key_size, int index, off_t len)
-{
-	struct fs_stat st;
-	char *dst;
-	int r;
-
-	r = fs_inode_stat(key, key_size, CHFS_STAT_NOFOLLOW, &st);
-	if (r != KV_SUCCESS)
-		return (r);
-	dst = path_backend(key);
-	if (dst == NULL)
-		return (KV_ERR_NO_BACKEND_PATH);
-	r = backend_truncate(dst, index * st.chunk_size + len);
-	free(dst);
-	return (r);
-}
-
 static void
 inode_truncate(hg_handle_t h)
 {
@@ -826,15 +786,15 @@ inode_truncate(hg_handle_t h)
 			err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
-		/* the client caches the chunk when it is not in the cache */
 		err = fs_inode_truncate(in.key.v, in.key.s, in.len);
-		/* chunk 0 has CHFS_FS_TRUNC, and it is done by the flush */
-		if (err == KV_SUCCESS && index > 0 && path_backend_root())
-			err = backend_truncate_chunk(in.key.v, in.key.s, index,
-				in.len);
+		if (err == KV_ERR_NO_ENTRY) {
+			err = backend_stat(in.key.v, in.key.s, 0, 0, NULL);
+			if (err == KV_ERR_NO_BACKEND_PATH)
+				err = KV_ERR_NO_ENTRY;
+		}
 	}
 	free(target);
-	if (err != KV_SUCCESS && err != KV_ERR_NO_ENTRY)
+	if (err != KV_SUCCESS)
 		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
 				kv_err_string(err));
 
@@ -926,10 +886,7 @@ inode_unlink_chunk_all(hg_handle_t h)
 	}
 	log_debug("%s: path=%s index=%d", diag, in.path, in.index);
 
-	/* the chunks should not be cached from the backend after removal */
-	if (in.index & CHFS_UNLINK_TRUNC)
-		backend_old_add(in.path);
-	fs_inode_unlink_chunk_all(in.path, in.index & ~CHFS_UNLINK_TRUNC);
+	fs_inode_unlink_chunk_all(in.path, in.index);
 
 	ret = margo_free_input(h, &in);
 	if (ret != HG_SUCCESS)

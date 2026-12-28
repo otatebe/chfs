@@ -148,8 +148,7 @@ inode_read_rdma(hg_handle_t h)
 		a.value_size = in.value_size;
 		kv_lock(in.key.v, in.key.s, diag, in.value_size, in.offset);
 		out.err = kv_get_cb(in.key.v, in.key.s, read_rdma_cb, &a);
-		if (out.err == KV_ERR_NO_ENTRY &&
-			!backend_is_old(in.key.v, in.key.s)) {
+		if (out.err == KV_ERR_NO_ENTRY) {
 			char *bdata = backend_read_cache_local(
 				in.key.v, in.key.s, in.chunk_size, NULL, NULL);
 

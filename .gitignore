@@ -35,6 +35,7 @@ dev/test/no_space_nobackend
 dev/test/create_race
 dev/test/trunc
 dev/test/trunc_parallel
+dev/test/trunc_restart
 
 ## spack
 removed_la_files.txt

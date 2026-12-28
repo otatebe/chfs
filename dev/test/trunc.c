@@ -12,8 +12,9 @@
  *
  * chfs_dir is the directory in CHFS corresponding to backend_dir.
  *
- * An existing file is truncated, and written with shorter data.  The old data
- * should not be seen in CHFS just after that, and in the backend after sync.
+ * An existing file is truncated by O_TRUNC, and written with shorter data.
+ * The old data should not be seen in CHFS just after that, and in the backend
+ * after sync.
  */
 
 #define _(p) assert((p) == 0)
@@ -26,11 +27,11 @@
 enum { DIRTY, FLUSHED, BACKEND, NUM_STATE };
 static const char *state_name[] = { "dirty", "flushed", "backend" };
 
-enum { OPEN, CREATE, CREATE_COMPAT, CREATE_CHUNK_SIZE, TRUNCATE, FTRUNCATE,
-	REVERSE, REVERSE_SYNC, NUM_OP };
+enum { OPEN, CREATE, CREATE_COMPAT, CREATE_CHUNK_SIZE, REVERSE,
+	REVERSE_SYNC, NUM_OP };
 static const char *op_name[] = { "open", "create", "create without O_CREAT",
-	"create with another chunk size", "truncate", "ftruncate",
-	"reverse order", "reverse order with sync" };
+	"create with another chunk size", "reverse order",
+	"reverse order with sync" };
 
 static char old[OLD_SIZE], new[NEW_SIZE], rbuf[OLD_SIZE + 1];
 static const char *backend_dir, *chfs_dir = ".";
@@ -97,12 +98,6 @@ write_new(const char *path, int op, int size)
 	if (op == CREATE_CHUNK_SIZE)
 		chunk *= 2;
 	switch (op) {
-	case TRUNCATE:
-		_(chfs_truncate(path, 0));
-		/* FALLTHROUGH */
-	case FTRUNCATE:
-		fd = chfs_open(path, O_WRONLY);
-		break;
 	case CREATE:
 	case CREATE_CHUNK_SIZE:
 		fd = chfs_create_chunk_size(path,
@@ -115,8 +110,6 @@ write_new(const char *path, int op, int size)
 		fd = chfs_open(path, O_WRONLY | O_TRUNC);
 	}
 	assert(fd >= 0);
-	if (op == FTRUNCATE)
-		_(chfs_ftruncate(fd, 0));
 	if (op == REVERSE || op == REVERSE_SYNC) {
 		/* the last chunk may be flushed before chunk 0 is written */
 		for (i = (size - 1) / CHUNK; size > 0 && i >= 0; --i) {
@@ -151,7 +144,7 @@ main(int argc, char *argv[])
 	for (i = 0; i < sizeof new; ++i)
 		new[i] = 'a' + i % 23;
 	for (state = 0; state < (backend_dir ? NUM_STATE : 1); ++state)
-		for (op = 0; op <= NUM_OP; ++op)
+		for (op = 0; op < NUM_OP; ++op)
 			for (i = 0; i < sizeof size / sizeof size[0]; ++i) {
 				snprintf(path, sizeof path,
 					"%s/test-trunc-%d-%d", chfs_dir,
@@ -161,22 +154,9 @@ main(int argc, char *argv[])
 					backend_dir : "", (int)getpid(), n++);
 				create_old(path, bpath, state);
 				snprintf(msg, sizeof msg, "%s: %s",
-					state_name[state], op < NUM_OP ?
-					op_name[op] : "shorten");
-				if (op < NUM_OP)
-					write_new(path, op, size[i]);
-				else {
-					/* the rest is not changed */
-					memset(new, 'A', sizeof new);
-					_(chfs_truncate(path, size[i]));
-				}
+					state_name[state], op_name[op]);
+				write_new(path, op, size[i]);
 				check(path, bpath, size[i], msg);
-				if (op == NUM_OP) {
-					int j;
-
-					for (j = 0; j < sizeof new; ++j)
-						new[j] = 'a' + j % 23;
-				}
 				_(chfs_unlink(path));
 				if (backend_dir)
 					unlink(bpath);

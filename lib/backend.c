@@ -89,21 +89,14 @@ backend_write_key(const char *key, mode_t mode,
 	return (r);
 }
 
-/* shortens the backend file.  It is not extended */
+/* removes the data of the backend file if it exists */
 int
-backend_truncate(const char *dst, off_t len)
+backend_truncate(const char *dst)
 {
-	struct stat sb;
 	static const char diag[] = "backend_truncate";
 
-	if (stat(dst, &sb) == -1)
-		return (errno == ENOENT ? KV_SUCCESS : fs_err(-errno, diag));
-	if (!S_ISREG(sb.st_mode) || sb.st_size <= len)
-		return (KV_SUCCESS);
-	if (truncate(dst, len) == -1)
+	if (truncate(dst, 0) == -1 && errno != ENOENT)
 		return (fs_err(-errno, diag));
-	log_info("%s: %s: %ld to %ld bytes", diag, dst, (long)sb.st_size,
-		(long)len);
 	return (KV_SUCCESS);
 }
 

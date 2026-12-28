@@ -15,8 +15,8 @@
  *
  * chfs_dir is the directory in CHFS corresponding to backend_dir.
  *
- * Processes truncate a file, and write chunks of it in parallel after that.
- * The data should be correct in CHFS and the backend.
+ * Processes open a file by O_TRUNC, and write chunks of it in parallel after
+ * that.  The data should be correct in CHFS and the backend.
  */
 
 #define _(p) assert((p) == 0)
@@ -29,10 +29,10 @@
 #define NEW_SIZE	(CHUNK * NEW_CHUNKS - CHUNK / 2)
 #define DELAY		200	/* usec */
 
-enum { FIRST, ALL_OPEN, ALL_CREATE, ALL_COMPAT, FTRUNCATE, NUM_OP };
+enum { FIRST, ALL_OPEN, ALL_CREATE, ALL_COMPAT, NUM_OP };
 static const char *op_name[] = { "the first process opens by O_TRUNC",
 	"all open by O_TRUNC", "all create by O_TRUNC",
-	"all create without O_CREAT", "one truncates after all open" };
+	"all create without O_CREAT" };
 
 static char buf[CHUNK * (OLD_CHUNKS + 1)];
 
@@ -121,9 +121,6 @@ main(int argc, char *argv[])
 		if (rank > 0 || op != FIRST)
 			fd = open_file(path, op);
 		assert(fd >= 0);
-		pthread_barrier_wait(barrier);
-		if (rank == 0 && op == FTRUNCATE)
-			_(chfs_ftruncate(fd, 0));
 		pthread_barrier_wait(barrier);
 
 		/* the last chunk is written first */
