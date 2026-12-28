@@ -31,7 +31,7 @@ fs_server_init_more(margo_instance_id mid, char *db_dir, size_t db_size,
 		fs_readdir_out_t, inode_readdir);
 
 	fs_client_init_more_internal(read_rdma_rpc, readdir_rpc);
-	fs_inode_init(db_dir, niothreads);
+	fs_inode_init(db_dir, db_size, niothreads);
 }
 
 void

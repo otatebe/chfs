@@ -72,8 +72,11 @@ static __thread int __r;
 	((__r = abt_io_unlink(abtio, path)) < 0 ? (errno = -__r), -1 : __r)
 #endif
 
+static void
+count_cache(size_t limit);
+
 void
-fs_inode_init(char *dir, int niothreads)
+fs_inode_init(char *dir, size_t db_size, int niothreads)
 {
 	int r;
 
@@ -92,6 +95,7 @@ fs_inode_init(char *dir, int niothreads)
 		log_fatal("abt_io_init failed, abort");
 #endif
 	log_info("fs_inode_init: path %s", dir);
+	count_cache(db_size);
 }
 
 /*
@@ -278,7 +282,7 @@ fs_inode_dirty(int fd, const char *p)
 
 	r = fgetxattr(fd, FS_XATTR_CACHE_FLAGS, &flags, sizeof(flags));
 	if (r > 0 && !(flags & CHFS_FS_DIRTY)) {
-		flags |= CHFS_FS_DIRTY;
+		flags = (flags | CHFS_FS_DIRTY) & ~CHFS_FS_EVICTED;
 		r = fsetxattr(fd, FS_XATTR_CACHE_FLAGS, &flags, sizeof(flags),
 			0);
 	}
@@ -301,7 +305,7 @@ fs_inode_dirty(int fd, const char *p)
 		log_error("%s: %s: metadata size mismatch", diag, p);
 		r = -EIO;
 	} else if ((mdata.flags & CHFS_FS_DIRTY) == 0) {
-		mdata.flags |= CHFS_FS_DIRTY;
+		mdata.flags = (mdata.flags | CHFS_FS_DIRTY) & ~CHFS_FS_EVICTED;
 		r = pwrite(fd, &mdata, msize, 0);
 		if (r == -1) {
 			r = -errno;
@@ -315,6 +319,94 @@ fs_inode_dirty(int fd, const char *p)
 	}
 #endif
 	return (r);
+}
+
+/*
+ * the limit of the data in the scratch directory, and the current usage.
+ * The usage is not counted when the limit is 0
+ */
+static size_t cache_limit;
+static size_t cache_usage;
+
+/* returns 1 if the usage exceeds the limit by adding size */
+int
+fs_inode_is_over_limit(size_t size)
+{
+	return (cache_limit > 0 && __atomic_load_n(&cache_usage,
+		__ATOMIC_RELAXED) + size > cache_limit);
+}
+
+/* returns the size of the data in the scratch directory */
+static size_t
+data_size(const char *p)
+{
+	struct stat sb;
+	size_t chunk_size;
+	int16_t flags;
+
+	if (lstat(p, &sb) == -1 || !S_ISREG(sb.st_mode) ||
+		sb.st_size <= msize)
+		return (0);
+	if (get_metadata(p, &chunk_size, &flags) < 0 ||
+		(flags & CHFS_FS_EVICTED))
+		return (0);
+	return (sb.st_size - msize);
+}
+
+/* a chunk not in the backend directory cannot be evicted */
+static int
+has_backend(const char *key)
+{
+	char *dst = path_backend(key);
+
+	free(dst);
+	return (dst != NULL);
+}
+
+static int
+is_evicted(const char *p)
+{
+	size_t chunk_size;
+	int16_t flags;
+
+	return (get_metadata(p, &chunk_size, &flags) >= 0 &&
+		(flags & CHFS_FS_EVICTED));
+}
+
+int
+fs_inode_is_evicted(char *key, size_t key_size)
+{
+	char *p = key_to_path(key, key_size);
+	int r;
+
+	if (p == NULL)
+		return (0);
+	r = is_evicted(p);
+	free(p);
+	return (r);
+}
+
+/*
+ * an operation that changes the size of the data is between usage_begin()
+ * and usage_end().  The key is locked not to count concurrent operations
+ * twice
+ */
+static size_t
+usage_begin(char *key, size_t key_size, const char *p, const char *diag)
+{
+	if (cache_limit == 0)
+		return (0);
+	kv_lock(key, key_size, diag, 0, 0);
+	return (data_size(p));
+}
+
+static void
+usage_end(char *key, size_t key_size, const char *p, size_t old)
+{
+	if (cache_limit == 0)
+		return;
+	__atomic_add_fetch(&cache_usage, data_size(p) - old, __ATOMIC_RELAXED);
+	kv_unlock(key, key_size);
 }
 
 static int
@@ -364,6 +456,7 @@ fs_inode_create_unlocked(char *key, size_t key_size, uint32_t uid,
 	char *p;
 	mode_t mode = MODE_MASK(emode);
 	int16_t flags = FLAGS_FROM_MODE(emode);
+	size_t old;
 	int r, fd;
 	static const char diag[] = "fs_inode_create";
 
@@ -372,6 +465,7 @@ fs_inode_create_unlocked(char *key, size_t key_size, uint32_t uid,
 		return (KV_ERR_NO_MEMORY);
 
 	log_debug("%s: %s mode %o chunk_size %ld", diag, p, mode, chunk_size);
+	old = usage_begin(key, key_size, p, diag);
 	if (S_ISREG(mode)) {
 		if (!(flags & CHFS_FS_CACHE))
 			flags |= CHFS_FS_DIRTY;
@@ -403,6 +497,7 @@ fs_inode_create_unlocked(char *key, size_t key_size, uint32_t uid,
 			r = -errno;
 	} else
 		r = -ENOTSUP;
+	usage_end(key, key_size, p, old);
 	if (r < 0)
 		log_error("%s: %s (%o): %s", diag, p, mode, strerror(-r));
 	else if (!(flags & CHFS_FS_CACHE))
@@ -440,6 +535,7 @@ fs_inode_create_stat_unlocked(char *key, size_t key_size, struct fs_stat *st,
 	struct timespec times[2];
 	mode_t mode = MODE_MASK(st->mode);
 	int16_t flags = 0;
+	size_t old;
 	int r, fd;
 	static const char diag[] = "fs_inode_create_stat";
 
@@ -450,6 +546,7 @@ fs_inode_create_stat_unlocked(char *key, size_t key_size, struct fs_stat *st,
 	log_debug("%s: %s mode %o chunk_size %ld", diag, p, mode,
 		st->chunk_size);
 	if (S_ISREG(mode)) {
+		old = usage_begin(key, key_size, p, diag);
 		fd = r = fs_open(p, O_CREAT|O_WRONLY|O_TRUNC, mode,
 			&st->chunk_size, &flags, NULL);
 		if (fd >= 0) {
@@ -462,6 +559,7 @@ fs_inode_create_stat_unlocked(char *key, size_t key_size, struct fs_stat *st,
 			}
 			close(fd);
 		}
+		usage_end(key, key_size, p, old);
 	} else
 		r = fs_inode_create(key, key_size, st->uid, st->gid, st->mode,
 			st->chunk_size, buf, size);
@@ -553,8 +651,8 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 	char *p;
 	mode_t mode = MODE_MASK(emode);
 	int16_t flags = FLAGS_FROM_MODE(emode);
-	size_t ss;
-	int fd, r = 0, does_create = 0;
+	size_t ss, old;
+	int fd, r = 0, r2, does_create = 0;
 	static const char diag[] = "fs_inode_write";
 
 	p = key_to_path(key, key_size);
@@ -573,6 +671,14 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 	}
 	if (!(flags & CHFS_FS_CACHE))
 		flags |= CHFS_FS_DIRTY;
+	old = usage_begin(key, key_size, p, diag);
+	if (offset + ss > old && fs_inode_is_over_limit(offset + ss - old) &&
+		!has_backend(key)) {
+		usage_end(key, key_size, p, old);
+		log_info("%s: %s: over the cache limit", diag, p);
+		free(p);
+		return (KV_ERR_NO_SPACE);
+	}
 	/* lock chunk */
 	fd = r = fs_open(p, O_RDWR, mode, &chunk_size, &flags, &does_create);
 	if (fd >= 0) {
@@ -585,6 +691,15 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 			fs_inode_flush_enq(key, key_size);
 		close(fd);
 	}
+	/* an evicted chunk is read back */
+	if (r >= 0 && !does_create && (flags & CHFS_FS_CACHE) &&
+		is_evicted(p)) {
+		if (r < ss)
+			r = -ENOSPC;
+		else if ((r2 = set_metadata(p, chunk_size, CHFS_FS_CACHE)) < 0)
+			r = r2;
+	}
+	usage_end(key, key_size, p, old);
 	if (r >= 0)
 		*size = r;
 err:
@@ -623,6 +738,12 @@ fs_inode_read(char *key, size_t key_size, void *buf, size_t *size,
 	fd = r = fs_open(p, O_RDONLY, 0644, &chunk_size, &flags, NULL);
 	if (r < 0)
 		goto done;
+	if (flags & CHFS_FS_EVICTED) {
+		/* the caller reads the backend */
+		close(fd);
+		r = -ENOENT;
+		goto done;
+	}
 	log_debug("%s: chunk_size %ld", diag, chunk_size);
 
 	ss = *size;
@@ -718,6 +839,7 @@ static int
 fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 {
 	char *p;
+	size_t old;
 	int r, fd;
 	static const char diag[] = "fs_inode_truncate";
 
@@ -726,6 +848,7 @@ fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 		return (KV_ERR_NO_MEMORY);
 
 	log_debug("%s: %s len %ld", diag, p, len);
+	old = usage_begin(key, key_size, p, diag);
 	r = truncate(p, len + msize);
 	if (r == -1)
 		r = -errno;
@@ -738,6 +861,7 @@ fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 		} else
 			r = -errno;
 	}
+	usage_end(key, key_size, p, old);
 	free(p);
 	return (fs_err(r, diag));
 }
@@ -762,6 +886,7 @@ fs_inode_remove(char *key, size_t key_size)
 {
 	char *p;
 	struct stat sb;
+	size_t old;
 	int r;
 	static const char diag[] = "fs_inode_remove";
 
@@ -770,6 +895,7 @@ fs_inode_remove(char *key, size_t key_size)
 		return (KV_ERR_NO_MEMORY);
 
 	log_debug("%s: %s", diag, p);
+	old = usage_begin(key, key_size, p, diag);
 	if ((r = lstat(p, &sb)) == 0) {
 		if (S_ISDIR(sb.st_mode))
 			r = rmdir_r(p);
@@ -778,6 +904,7 @@ fs_inode_remove(char *key, size_t key_size)
 	}
 	if (r == -1)
 		r = -errno;
+	usage_end(key, key_size, p, old);
 	free(p);
 	return (fs_err(r, diag));
 }
@@ -847,7 +974,9 @@ int
 fs_inode_unlink_chunk_all(char *path, int i)
 {
 	char p[PATH_MAX], *pp;
+	size_t old;
 	int len, klen, r;
+	static const char diag[] = "fs_inode_unlink_chunk_all";
 
 	if (path == NULL)
 		return (0);
@@ -861,7 +990,9 @@ fs_inode_unlink_chunk_all(char *path, int i)
 		pp = key_to_path(p, klen);
 		if (pp == NULL)
 			break;
+		old = usage_begin(p, klen, pp, diag);
 		r = unlink(pp);
+		usage_end(p, klen, pp, old);
 		free(pp);
 		if (r)
 			break;
@@ -869,13 +1000,37 @@ fs_inode_unlink_chunk_all(char *path, int i)
 	return (0);
 }
 
-static int num_dirty;
-
-/* nftw() starts at ENQ_DIRTY_TOP, and a path is ENQ_DIRTY_TOP "/" key */
-#define ENQ_DIRTY_TOP		"."
-#define ENQ_DIRTY_TOP_LEN	(sizeof(ENQ_DIRTY_TOP "/") - 1)
+/* nftw() starts at TOP_DIR, and a path is TOP_DIR "/" key */
+#define TOP_DIR		"."
+#define TOP_DIR_LEN	(sizeof(TOP_DIR "/") - 1)
 /* maximum number of directories nftw() keeps open */
-#define ENQ_DIRTY_NOPENFD	16
+#define NFTW_NOPENFD	16
+
+static int
+add_usage(const char *path, const struct stat *sb, int type, struct FTW *ftw)
+{
+	if (type == FTW_F)
+		__atomic_add_fetch(&cache_usage, data_size(path),
+			__ATOMIC_RELAXED);
+	return (0);
+}
+
+/* sets the limit, and counts the data left by the previous execution */
+static void
+count_cache(size_t limit)
+{
+	static const char diag[] = "count_cache";
+
+	cache_limit = limit;
+	if (cache_limit == 0)
+		return;
+	if (nftw(TOP_DIR, add_usage, NFTW_NOPENFD, FTW_PHYS) == -1)
+		log_error("%s: %s", diag, strerror(errno));
+	log_notice("%s: %lu bytes, limit %lu bytes", diag, cache_usage,
+		cache_limit);
+}
+
+static int num_dirty;
 
 /*
  * returns 1 if a directory or a symlink should be created in the backend.
@@ -917,7 +1072,7 @@ enq_dirty(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 	/* a parent directory created for a cached file */
 	if (type == FTW_D && r > 0 && (flags & CHFS_FS_CACHE))
 		return (0);
-	key = strdup(path + ENQ_DIRTY_TOP_LEN);
+	key = strdup(path + TOP_DIR_LEN);
 	if (key == NULL)
 		return (0);
 	key_size = path_to_key(key);
@@ -943,9 +1098,48 @@ int
 fs_inode_flush_enq_dirty(void)
 {
 	num_dirty = 0;
-	if (nftw(ENQ_DIRTY_TOP, enq_dirty, ENQ_DIRTY_NOPENFD, FTW_PHYS) == -1)
+	if (nftw(TOP_DIR, enq_dirty, NFTW_NOPENFD, FTW_PHYS) == -1)
 		log_error("fs_inode_flush_enq_dirty: %s", strerror(errno));
 	return (num_dirty);
+}
+
+/*
+ * removes the data of a clean chunk from the scratch directory.  The size and
+ * the metadata are kept, so that stat and unlink need not look up the backend.
+ * It should be called with the key locked.  CHFS_FS_EVICTED is set before,
+ * since the hole should not be read as the data after a crash
+ */
+static void
+evict(char *key, size_t key_size, const char *p, size_t chunk_size)
+{
+	struct stat sb;
+	struct timespec times[2];
+	size_t old;
+	int fd, r = 0;
+	static const char diag[] = "evict";
+
+	if (lstat(p, &sb) == -1 || sb.st_size <= msize)
+		return;
+	old = usage_begin(key, key_size, p, diag);
+	if (set_metadata(p, chunk_size, CHFS_FS_CACHE | CHFS_FS_EVICTED) < 0)
+		goto done;
+	fd = open(p, O_WRONLY, 0);
+	if (fd == -1)
+		r = -1;
+	else {
+		r = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			msize, sb.st_size - msize);
+		if (r == -1)
+			log_error("%s: %s: %s", diag, p, strerror(errno));
+		close(fd);
+	}
+	if (r == -1)
+		set_metadata(p, chunk_size, CHFS_FS_CACHE);
+	times[0] = sb.st_atim;
+	times[1] = sb.st_mtim;
+	utimensat(AT_FDCWD, p, times, AT_SYMLINK_NOFOLLOW);
+done:
+	usage_end(key, key_size, p, old);
 }
 
 int
@@ -1064,6 +1258,8 @@ free_dst:
 		} else {
 			r = set_metadata(p, chunk_size,
 			    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
+			if (r >= 0 && fs_inode_is_over_limit(0))
+				evict(key, key_size, p, chunk_size);
 			r = fs_err(r, diag);
 		}
 		kv_unlock_flush(key, key_size);

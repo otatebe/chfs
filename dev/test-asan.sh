@@ -47,6 +47,9 @@ sh ./test-flush-error.sh
 # writes during the flush
 sh ./test-flush-race.sh
 
+# the limit of the data in the scratch directory
+sh ./test-cache-limit.sh
+
 # O_TRUNC of existing files
 sh ./test-trunc.sh
 

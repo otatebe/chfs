@@ -43,20 +43,60 @@ backend_cache_local(char *path, size_t psize, char *buf, size_t size,
 	log_debug("%s: path=%s index=%d size=%ld", diag, path, index, size);
 }
 
+/*
+ * the size of an evicted chunk may be smaller than that in the backend, which
+ * is not truncated by truncate
+ */
+static char *
+backend_read_local(char *path, size_t psize, size_t chunk_size,
+	struct fs_stat *st, size_t *size)
+{
+	struct fs_stat sb;
+	char *buf = backend_read(path, psize, chunk_size, st, size);
+
+	if (buf != NULL && fs_inode_stat(path, psize, 1, &sb) == KV_SUCCESS &&
+		(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED) &&
+		*size > sb.size)
+		*size = sb.size;
+	return (buf);
+}
+
 char *
 backend_read_cache_local(char *path, size_t psize, size_t chunk_size,
 	struct fs_stat *stp, size_t *size)
 {
 	size_t s;
 	struct fs_stat st;
-	char *buf = backend_read(path, psize, chunk_size, &st, &s);
+	char *buf = backend_read_local(path, psize, chunk_size, &st, &s);
 
 	if (buf != NULL) {
-		backend_cache_local(path, psize, buf, s, &st, chunk_size);
+		if (!fs_inode_is_over_limit(s))
+			backend_cache_local(path, psize, buf, s, &st,
+				chunk_size);
 		if (size)
 			*size = s;
 		if (stp)
 			*stp = st;
 	}
 	return (buf);
+}
+
+/*
+ * reads the data of a chunk back before a part of it is changed, where the
+ * chunk is evicted or does not exist.  It is cached also over the limit
+ */
+int
+backend_read_back_local(char *path, size_t psize, size_t chunk_size)
+{
+	struct fs_stat st;
+	size_t s;
+	char *buf = backend_read_local(path, psize, chunk_size, &st, &s);
+
+	if (buf != NULL) {
+		backend_cache_local(path, psize, buf, s, &st, chunk_size);
+		free(buf);
+	}
+	if (!fs_inode_is_evicted(path, psize))
+		return (KV_SUCCESS);
+	return (buf == NULL ? KV_ERR_PARTIAL_READ : KV_ERR_NO_SPACE);
 }

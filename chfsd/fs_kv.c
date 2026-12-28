@@ -17,6 +17,19 @@
 #include "fs_kv.h"
 #include "lock.h"
 
+/* the size of the pool is limited, and chunks are not evicted */
+int
+fs_inode_is_over_limit(size_t size)
+{
+	return (0);
+}
+
+int
+fs_inode_is_evicted(char *key, size_t key_size)
+{
+	return (0);
+}
+
 static struct inode *
 create_inode_all(uint32_t uid, uint32_t gid, uint32_t mode, size_t chunk_size,
 	struct timespec *mtime, struct timespec *ctime,

@@ -113,10 +113,15 @@ typedef struct {
 
 #define CHFS_FS_CACHE		1
 #define CHFS_FS_DIRTY		2
+/*
+ * the data is only in the backend, and the chunk in the scratch directory is
+ * a hole of the same size.  It is not dirty.  4 is CHFS_S_IFREP
+ */
+#define CHFS_FS_EVICTED		8
 
 #define FLAGS_SHIFT		28
 #define MODE_MASK(m)		((m) & ((1 << FLAGS_SHIFT) - 1))
-#define MODE_FLAGS(m, f)	((m) | (f) << FLAGS_SHIFT)
+#define MODE_FLAGS(m, f)	((m) | (uint32_t)(f) << FLAGS_SHIFT)
 #define FLAGS_FROM_MODE(m)	((m) >> FLAGS_SHIFT)
 
 /* also defined in chfs.h */

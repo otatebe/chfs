@@ -244,8 +244,7 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	off_t offset, uint32_t emode, size_t chunk_size)
 {
 	struct fs_stat sb;
-	char *bdata;
-	int r;
+	int r = KV_SUCCESS;
 	static const char diag[] = "fs_write";
 
 	if (path_backend_root())
@@ -255,14 +254,21 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	 * the whole chunk.  Otherwise, the rest of the chunk is hidden
 	 */
 	if (path_backend_root() && (offset > 0 || *size < chunk_size) &&
-		fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS) {
-		bdata = backend_read_cache_local(key, key_size, chunk_size,
-			NULL, NULL);
-		free(bdata);
-	}
-	r = fs_inode_write(key, key_size, buf, size, offset, emode, chunk_size);
+		(fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS ||
+		 (FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED)))
+		r = backend_read_back_local(key, key_size, chunk_size);
+	if (r == KV_SUCCESS)
+		r = fs_inode_write(key, key_size, buf, size, offset, emode,
+			chunk_size);
 	if (path_backend_root())
 		kv_unlock(key, key_size);
+	/*
+	 * the flush evicts the chunk.  An error is ignored here since the
+	 * chunk stays dirty, and is also in the flush list
+	 */
+	if (r == KV_SUCCESS && path_backend_root() &&
+		!(emode & CHFS_O_CACHE) && fs_inode_is_over_limit(0))
+		fs_inode_flush(key, key_size);
 	return (r);
 }
 
@@ -493,7 +499,8 @@ inode_read(hg_handle_t h)
 					out.value.s = 0;
 				free(bdata);
 				out.err = KV_SUCCESS;
-			}
+			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
+				out.err = KV_ERR_PARTIAL_READ;
 		}
 		if (path_backend_root())
 			kv_unlock(in.key.v, in.key.s);
@@ -597,7 +604,8 @@ inode_read_rdma(hg_handle_t h)
 					out.value_size = 0;
 				free(bdata);
 				out.err = KV_SUCCESS;
-			}
+			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
+				out.err = KV_ERR_PARTIAL_READ;
 		}
 		if (path_backend_root())
 			kv_unlock(in.key.v, in.key.s);
@@ -755,6 +763,27 @@ destroy:
 }
 DEFINE_MARGO_RPC_HANDLER(inode_copy_rdma)
 
+static int
+fs_truncate(char *key, size_t key_size, off_t len)
+{
+	struct fs_stat sb;
+	int r = KV_SUCCESS;
+	static const char diag[] = "fs_truncate";
+
+	if (path_backend_root())
+		kv_lock(key, key_size, diag, len, 0);
+	/* the rest of an evicted chunk is necessary */
+	if (path_backend_root() && len > 0 &&
+		fs_inode_stat(key, key_size, 1, &sb) == KV_SUCCESS &&
+		(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED))
+		r = backend_read_back_local(key, key_size, sb.chunk_size);
+	if (r == KV_SUCCESS)
+		r = fs_inode_truncate(key, key_size, len);
+	if (path_backend_root())
+		kv_unlock(key, key_size);
+	return (r);
+}
+
 static void
 inode_truncate(hg_handle_t h)
 {
@@ -786,7 +815,7 @@ inode_truncate(hg_handle_t h)
 			err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
-		err = fs_inode_truncate(in.key.v, in.key.s, in.len);
+		err = fs_truncate(in.key.v, in.key.s, in.len);
 		if (err == KV_ERR_NO_ENTRY) {
 			err = backend_stat(in.key.v, in.key.s, 0, 0, NULL);
 			if (err == KV_ERR_NO_BACKEND_PATH)

@@ -37,7 +37,7 @@ chfsctl - manage CHFS servers
 : specifies a protocol like sm, sockets, tcp, and verbs.  Default is tcp.
 
 -s db_size
-: specifies a database size.  This option is only effective when using the pmemkv and fsdax.  Default is 1 GiB.
+: specifies a database size in bytes for each server.  A suffix of KiB, MiB, GiB, TiB (powers of 1024), or KB, MB, GB, TB (powers of 1000) can be used, like 100GiB.  K, M, G and T are the same as KiB, MiB, GiB and TiB.  When using the pmemkv and fsdax, it is the size of the pool.  Default is 1 GiB.  Otherwise, it is the limit of the data in the scratch directory.  Default is no limit.  See chfsd(8) for details.
 
 -C
 : specifies CPU socket number to execute.
