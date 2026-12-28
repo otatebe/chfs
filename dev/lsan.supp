@@ -10,6 +10,10 @@ leak:fuse_fs_new
 # returning it to the handle cache
 leak:__margo_handle_cache_init
 
+# libfabric (2.5.1) may not free the error data of a connection that is
+# copied for the event queue
+leak:xnet_ep_disable
+
 # Open MPI, when chstagein and chfind are built with MPI
 leak:libmpi.so
 leak:libopen-pal.so

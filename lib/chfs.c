@@ -1449,12 +1449,19 @@ create_chunk_size(const char *path, int32_t flags, mode_t mode,
 	return (-1);
 }
 
+static int
+open_chunk_size(const char *path, int32_t flags, int chunk_size);
+
 #define CREATE_RETRY_MAX	10
 
 /*
  * An existing file is truncated without O_CREAT for compatibility, and with
  * O_CREAT|O_TRUNC.  With O_CREAT only, it is opened as it is.  With
- * O_CREAT|O_EXCL, it fails by EEXIST
+ * O_CREAT|O_EXCL, it fails by EEXIST.
+ *
+ * It is always created exclusively to know whether all chunks of an existing
+ * file should be removed.  chstagein with CHFS_O_CACHE is an exception, since
+ * the file exists in the backend
  */
 int
 chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
@@ -1462,12 +1469,14 @@ chfs_create_chunk_size(const char *path, int32_t flags, mode_t mode,
 {
 	int excl, fd, i;
 
-	excl = (flags & O_CREAT) && ((flags & O_EXCL) || !(flags & O_TRUNC));
+	if (!(flags & O_CREAT))
+		flags = (flags & ~O_EXCL) | O_TRUNC;
+	excl = (flags & O_CREAT) || !(flags & CHFS_O_CACHE);
 	for (i = 0;; ++i) {
 		fd = create_chunk_size(path, flags, mode, chunk_size, excl);
 		if (fd >= 0 || !excl || (flags & O_EXCL) || errno != EEXIST)
 			return (fd);
-		fd = chfs_open(path, flags);
+		fd = open_chunk_size(path, flags, chunk_size);
 		/* it may be removed after the create failed */
 		if (fd >= 0 || errno != ENOENT || i >= CREATE_RETRY_MAX)
 			return (fd);
@@ -1527,12 +1536,52 @@ static void root_stat(struct stat *st);
 #define O_PATH 0
 #endif
 
+static int
+chfs_unlink_chunk_all(char *path, int index);
+
 /*
+ * removes all data of an existing file, whose mode is not changed.  The
+ * backend file is truncated here, not by the flush, so that it is before any
+ * new data is flushed.  An old chunk being flushed may be written after that
+ */
+static hg_return_t
+truncate_all(char *path, struct fs_stat *st, int chunk_size, int *errp)
+{
+	hg_return_t ret;
+	char *dst;
+
+	if (st->size >= st->chunk_size)
+		chfs_unlink_chunk_all(path, 1);
+	dst = path_backend(path);
+	if (dst != NULL) {
+		*errp = backend_truncate(dst);
+		free(dst);
+		if (*errp != KV_SUCCESS)
+			return (HG_SUCCESS);
+	}
+	/* chunk 0 may be only in the backend */
+	ret = chfs_rpc_inode_create(path, strlen(path) + 1, MODE_MASK(st->mode),
+		chunk_size, errp);
+	if (ret == HG_SUCCESS && *errp == KV_SUCCESS)
+		st->chunk_size = chunk_size;
+	else if (ret == HG_SUCCESS && *errp == KV_ERR_NO_SPACE) {
+		/* the chunk size is not changed */
+		ret = chfs_rpc_truncate(path, strlen(path) + 1, 0, errp);
+		/* data is written to the backend when there is no space */
+		if (ret == HG_SUCCESS && *errp == KV_ERR_NO_ENTRY)
+			*errp = KV_SUCCESS;
+	}
+	return (ret);
+}
+
+/*
+ * With O_TRUNC, chunk_size is the new chunk size, or 0 not to change it.
+ *
  * With O_APPEND, the file position is set to the end of the file only at
  * open.  Appends by the file descriptors opened separately are not atomic
  */
-int
-chfs_open(const char *path, int32_t flags)
+static int
+open_chunk_size(const char *path, int32_t flags, int chunk_size)
 {
 	char *p = canonical_fullpath(path);
 	struct fs_stat st;
@@ -1585,6 +1634,16 @@ chfs_open(const char *path, int32_t flags)
 			errno = ENOTDIR;
 			return (-1);
 		}
+		if (S_ISREG(MODE_MASK(st.mode)) && (flags & O_TRUNC) &&
+			!(flags & O_PATH)) {
+			if (chunk_size <= 0)
+				chunk_size = st.chunk_size;
+			/* it may be just created by another process */
+			if (st.size > 0 || st.chunk_size != chunk_size)
+				ret = truncate_all(p, &st, chunk_size, &err);
+		}
+	}
+	if (ret == HG_SUCCESS && err == KV_SUCCESS) {
 		fd = create_fd(p, MODE_MASK(st.mode), st.chunk_size);
 		if (fd >= 0 && (flags & O_APPEND) &&
 			S_ISREG(MODE_MASK(st.mode)) &&
@@ -1600,6 +1659,12 @@ chfs_open(const char *path, int32_t flags)
 	log_info("%s: path=%s fd=%d", diag, p, fd);
 	free(p);
 	return (fd);
+}
+
+int
+chfs_open(const char *path, int32_t flags)
+{
+	return (open_chunk_size(path, flags, 0));
 }
 
 #define MAX_INT_SIZE 11

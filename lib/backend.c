@@ -89,6 +89,17 @@ backend_write_key(const char *key, mode_t mode,
 	return (r);
 }
 
+/* removes the data of the backend file if it exists */
+int
+backend_truncate(const char *dst)
+{
+	static const char diag[] = "backend_truncate";
+
+	if (truncate(dst, 0) == -1 && errno != ENOENT)
+		return (fs_err(-errno, diag));
+	return (KV_SUCCESS);
+}
+
 int
 backend_stat(char *path, size_t psize, size_t chunk_size, uint32_t flag,
 	struct fs_stat *st)
