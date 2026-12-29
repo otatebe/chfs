@@ -30,6 +30,10 @@ fs_inode_is_evicted(char *key, size_t key_size)
 	return (0);
 }
 
+void
+fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
+{}
+
 static struct inode *
 create_inode_all(uint32_t uid, uint32_t gid, uint32_t mode, size_t chunk_size,
 	struct timespec *mtime, struct timespec *ctime,

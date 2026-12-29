@@ -98,5 +98,5 @@ backend_read_back_local(char *path, size_t psize, size_t chunk_size)
 	}
 	if (!fs_inode_is_evicted(path, psize))
 		return (KV_SUCCESS);
-	return (buf == NULL ? KV_ERR_PARTIAL_READ : KV_ERR_NO_SPACE);
+	return (buf == NULL ? KV_ERR_IO : KV_ERR_NO_SPACE);
 }

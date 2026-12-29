@@ -13,7 +13,10 @@
  * usage: cache_limit write backend_dir
  *	  cache_limit check backend_dir
  *	  cache_limit update backend_dir
+ *	  cache_limit stagein backend_dir
+ *	  cache_limit nobackend
  *	  cache_limit nospace
+ *	  cache_limit full
  *
  * The data is larger than the cache limit of chfsd.
  *
@@ -22,7 +25,12 @@
  * check: checks the files in CHFS, and in the backend after sync.
  * update: changes the files, whose chunks may be evicted, checks them, and
  * removes them.  Chunks should not be left when they are created again.
+ * stagein: stages files in, which are larger than the limit, and checks them.
+ * nobackend: after "write", chfsd is executed again without a backend.  Reads
+ * and partial writes of evicted chunks fail by EIO, and do not return a wrong
+ * data.
  * nospace: a write fails by ENOSPC without a backend.
+ * full: a write over the limit fails by ENOSPC when the backend is full.
  */
 
 #define _(p) assert((p) == 0)
@@ -41,12 +49,14 @@ static const char *op_name[] = { "overwrite", "overwrite a chunk", "append",
 	"truncate", "truncate to 0", "O_TRUNC" };
 
 static const char *backend_dir;
+/* "" for the path relative to CHFS_SUBDIR_PATH */
+static const char *top_dir = "/";
 static int nerr;
 
 static void
 file_name(char *path, size_t size, int i)
 {
-	snprintf(path, size, "/test-limit-%d", i);
+	snprintf(path, size, "%stest-limit-%d", top_dir, i);
 }
 
 static int
@@ -96,7 +106,7 @@ check_backend(int i, const char *buf, int size, int longer, const char *msg)
 	int fd, r = -1;
 
 	file_name(name, sizeof name, i);
-	snprintf(path, sizeof path, "%s%s", backend_dir, name);
+	snprintf(path, sizeof path, "%s/%s", backend_dir, name);
 	fd = open(path, O_RDONLY);
 	if (fd >= 0) {
 		r = read(fd, rbuf, sizeof rbuf);
@@ -207,7 +217,7 @@ update_all(void)
 	for (i = 0; i < NUM_FILES; ++i) {
 		file_name(name, sizeof name, i);
 		_(chfs_unlink(name));
-		snprintf(path, sizeof path, "%s%s", backend_dir, name);
+		snprintf(path, sizeof path, "%s/%s", backend_dir, name);
 		unlink(path);
 		memset(buf, 'Y', CHUNK);
 		write_file(i, O_WRONLY | O_CREAT, buf, CHUNK, 0);
@@ -217,7 +227,7 @@ update_all(void)
 	chfs_sync();
 	for (i = 0; i < NUM_FILES; ++i) {
 		file_name(name, sizeof name, i);
-		snprintf(path, sizeof path, "%s%s", backend_dir, name);
+		snprintf(path, sizeof path, "%s/%s", backend_dir, name);
 		unlink(path);
 	}
 }
@@ -231,7 +241,7 @@ write_backend_only(int i)
 	int fd, size = CHUNK * 2;
 
 	file_name(name, sizeof name, i);
-	snprintf(path, sizeof path, "%s%s", backend_dir, name);
+	snprintf(path, sizeof path, "%s/%s", backend_dir, name);
 	memset(buf, 'Z', size);
 	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	assert(fd >= 0);
@@ -247,8 +257,83 @@ write_backend_only(int i)
 	unlink(path);
 }
 
+/* files staged in are clean.  They are read again after they are updated */
+static void
+stage_in(void)
+{
+	static char buf[MAX_SIZE];
+	char path[4096], name[64];
+	int i, fd, size;
+
+	for (i = 0; i < NUM_FILES; ++i) {
+		file_name(name, sizeof name, i);
+		size = file_data(buf, i);
+		snprintf(path, sizeof path, "%s/%s", backend_dir, name);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		assert(fd >= 0);
+		assert(write(fd, buf, size) == size);
+		close(fd);
+		_(chfs_stagein(name));
+		check(i, buf, size, "stagein");
+	}
+	for (i = 0; i < NUM_FILES; ++i) {
+		size = file_data(buf, i);
+		check(i, buf, size, "read after stagein");
+		check_backend(i, buf, size, 0, "stagein");
+	}
+}
+
+/* chunk 0 of each file is read and written.  Some of them are evicted */
+static void
+no_backend(void)
+{
+	static char buf[MAX_SIZE], rbuf[CHUNK];
+	char path[64];
+	int i, fd, size, r, err, nevicted = 0;
+
+	for (i = 0; i < NUM_FILES; ++i) {
+		file_name(path, sizeof path, i);
+		size = file_data(buf, i);
+		if (size > CHUNK)
+			size = CHUNK;
+		fd = chfs_open(path, O_RDONLY);
+		assert(fd >= 0);
+		r = chfs_pread(fd, rbuf, CHUNK, 0);
+		err = errno;
+		_(chfs_close(fd));
+		if (r == size && memcmp(rbuf, buf, size) == 0)
+			continue;
+		++nevicted;
+		if (r != -1 || err != EIO)
+			error(i, "evicted", "read", r, -1);
+		fd = chfs_open(path, O_WRONLY);
+		assert(fd >= 0);
+		r = chfs_pwrite(fd, "X", 1, 1);
+		if (r == 1)
+			r = chfs_fsync(fd);
+		chfs_close(fd);
+		if (r != -1)
+			error(i, "evicted", "partial write", r, -1);
+		if (chfs_truncate(path, 2) != -1)
+			error(i, "evicted", "truncate", 2, -1);
+		/* a write of the whole chunk does not need the old data */
+		memset(buf, 'X', CHUNK);
+		write_file(i, O_WRONLY, buf, CHUNK, 0);
+		fd = chfs_open(path, O_RDONLY);
+		assert(fd >= 0);
+		r = chfs_pread(fd, rbuf, CHUNK, 0);
+		_(chfs_close(fd));
+		if (r != CHUNK || memcmp(rbuf, buf, CHUNK) != 0)
+			error(i, "evicted", "read after write", r, CHUNK);
+	}
+	printf("%d evicted files\n", nevicted);
+	if (nevicted == 0)
+		++nerr;
+}
+
+/* if the backend is full, the first write may fail */
 static int
-no_space(void)
+no_space(int backend_full)
 {
 	static char buf[CHUNK];
 	char path[64];
@@ -268,8 +353,10 @@ no_space(void)
 	}
 	printf("%d files written: %s\n", i, r == -1 ? strerror(err) :
 		"no error");
-	if (r != -1 || err != ENOSPC || i == 0)
+	if (r != -1 || err != ENOSPC || (i == 0 && !backend_full))
 		return (1);
+	if (backend_full)
+		return (0);
 	/* a file can be written after another file is removed */
 	file_name(path, sizeof path, 0);
 	_(chfs_unlink(path));
@@ -284,16 +371,30 @@ main(int argc, char *argv[])
 	static char buf[MAX_SIZE];
 	int i, size, r = 0;
 
-	if (argc < 2 || (argc < 3 && strcmp(argv[1], "nospace") != 0)) {
-		fprintf(stderr, "usage: cache_limit write|check|update "
-			"backend_dir\n\tcache_limit nospace\n");
+	if (argc < 2 || (argc < 3 && strcmp(argv[1], "nospace") != 0 &&
+		strcmp(argv[1], "full") != 0 &&
+		strcmp(argv[1], "nobackend") != 0)) {
+		fprintf(stderr, "usage: cache_limit write|check|update|stagein "
+			"backend_dir\n"
+			"\tcache_limit nobackend|nospace|full\n");
 		return (2);
 	}
 	backend_dir = argv[2];
+	/* a relative path is the same in the backend and in CHFS */
+	if (strcmp(argv[1], "stagein") == 0) {
+		_(chdir(backend_dir));
+		top_dir = "";
+	}
 	_(chfs_init(NULL));
 	chfs_set_chunk_size(CHUNK);
 	if (strcmp(argv[1], "nospace") == 0)
-		r = no_space();
+		r = no_space(0);
+	else if (strcmp(argv[1], "full") == 0)
+		r = no_space(1);
+	else if (strcmp(argv[1], "nobackend") == 0)
+		no_backend();
+	else if (strcmp(argv[1], "stagein") == 0)
+		stage_in();
 	else if (strcmp(argv[1], "update") == 0)
 		update_all();
 	else {

@@ -89,6 +89,43 @@ env -u CHFS_BACKEND_PATH test/cache_limit nospace || st=1
 check_usage
 stop
 chfsctl -h $HOSTS -c $SCR clean
+
+# files staged in are also evicted
+rm -rf $BACK/*
+start -b $BACK -s $LIMIT -O "-B sub"
+CHFS_SUBDIR_PATH=sub test/cache_limit stagein $BACK || st=1
+check_usage
+stop
+chfsctl -h $HOSTS -c $SCR clean
+
+# evicted data is not available without -b
+rm -rf $BACK/*
+start -b $BACK -s $LIMIT
+test/cache_limit write $BACK || st=1
+stop
+unset CHFS_BACKEND_PATH
+start
+test/cache_limit nobackend || st=1
+stop
+chfsctl -h $HOSTS -c $SCR clean
+
+# the backend is full.  A write fails, and the cache does not grow
+rm -rf $BACK/*
+sudo mount -t tmpfs -o size=2m,uid=$(id -u),gid=$(id -g) tmpfs $BACK
+start -b $BACK -s $LIMIT
+test/cache_limit full || st=1
+check_usage
+env -u CHFS_BACKEND_PATH test/cache_limit full || st=1
+stop
+# chfsd may still be running after chfsctl stop
+for i in $(seq 30); do
+	sudo umount $BACK 2> /dev/null && break
+	sleep 1
+done
+if mountpoint -q $BACK; then
+	echo $BACK: cannot unmount
+	exit 1
+fi
 ls -A $BACK
 rm -rf $SCR $BACK
 rm -f $HOSTS

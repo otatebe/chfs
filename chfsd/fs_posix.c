@@ -271,8 +271,22 @@ get_metadata(const char *path, size_t *size, int16_t *flags)
 	return (r);
 }
 
+/* returns 1 if the write of size bytes at offset covers all the data */
 static int
-fs_inode_dirty(int fd, const char *p)
+is_covered(int fd, size_t size, off_t offset)
+{
+	struct stat sb;
+
+	return (offset == 0 && fstat(fd, &sb) == 0 &&
+		size + msize >= sb.st_size);
+}
+
+/*
+ * marks a chunk dirty after size bytes are written at offset.  It fails if
+ * the chunk is evicted and is not read back, since the rest is not the data
+ */
+static int
+fs_inode_dirty(int fd, const char *p, size_t size, off_t offset)
 {
 	static const char diag[] = "fs_inode_dirty";
 	int r;
@@ -281,6 +295,9 @@ fs_inode_dirty(int fd, const char *p)
 	int16_t flags;
 
 	r = fgetxattr(fd, FS_XATTR_CACHE_FLAGS, &flags, sizeof(flags));
+	if (r > 0 && (flags & CHFS_FS_EVICTED) &&
+		!is_covered(fd, size, offset))
+		return (-EIO);
 	if (r > 0 && !(flags & CHFS_FS_DIRTY)) {
 		flags = (flags | CHFS_FS_DIRTY) & ~CHFS_FS_EVICTED;
 		r = fsetxattr(fd, FS_XATTR_CACHE_FLAGS, &flags, sizeof(flags),
@@ -304,6 +321,9 @@ fs_inode_dirty(int fd, const char *p)
 	} else if (mdata.msize != msize) {
 		log_error("%s: %s: metadata size mismatch", diag, p);
 		r = -EIO;
+	} else if ((mdata.flags & CHFS_FS_EVICTED) &&
+		!is_covered(fd, size, offset)) {
+		r = -EIO;
 	} else if ((mdata.flags & CHFS_FS_DIRTY) == 0) {
 		mdata.flags = (mdata.flags | CHFS_FS_DIRTY) & ~CHFS_FS_EVICTED;
 		r = pwrite(fd, &mdata, msize, 0);
@@ -323,17 +343,22 @@ fs_inode_dirty(int fd, const char *p)
 
 /*
  * the limit of the data in the scratch directory, and the current usage.
- * The usage is not counted when the limit is 0
+ * The usage is not counted when the limit is 0.  It may be negative when a
+ * file is removed before it is counted at start
  */
 static size_t cache_limit;
-static size_t cache_usage;
+static ssize_t cache_usage;
 
 /* returns 1 if the usage exceeds the limit by adding size */
 int
 fs_inode_is_over_limit(size_t size)
 {
-	return (cache_limit > 0 && __atomic_load_n(&cache_usage,
-		__ATOMIC_RELAXED) + size > cache_limit);
+	ssize_t usage;
+
+	if (cache_limit == 0)
+		return (0);
+	usage = __atomic_load_n(&cache_usage, __ATOMIC_RELAXED);
+	return ((usage > 0 ? usage : 0) + size > cache_limit);
 }
 
 /* returns the size of the data in the scratch directory */
@@ -593,7 +618,7 @@ fs_inode_stat(char *key, size_t key_size, uint32_t flag, struct fs_stat *st)
 	char *p;
 	struct stat sb;
 	int r;
-	int16_t flags;
+	int16_t flags = 0;
 	static const char diag[] = "fs_inode_stat";
 
 	p = key_to_path(key, key_size);
@@ -685,8 +710,9 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 		r = pwrite(fd, buf, ss, offset + msize);
 		if (r == -1)
 			r = -errno;
-		else if (!does_create && !(flags & CHFS_FS_CACHE))
-			fs_inode_dirty(fd, p);
+		else if (!does_create && !(flags & CHFS_FS_CACHE) &&
+			(r2 = fs_inode_dirty(fd, p, r, offset)) < 0)
+			r = r < ss ? -ENOSPC : r2;
 		if (!(flags & CHFS_FS_CACHE))
 			fs_inode_flush_enq(key, key_size);
 		close(fd);
@@ -741,7 +767,7 @@ fs_inode_read(char *key, size_t key_size, void *buf, size_t *size,
 	if (flags & CHFS_FS_EVICTED) {
 		/* the caller reads the backend */
 		close(fd);
-		r = -ENOENT;
+		r = has_backend(key) ? -ENOENT : -EIO;
 		goto done;
 	}
 	log_debug("%s: chunk_size %ld", diag, chunk_size);
@@ -855,7 +881,8 @@ fs_inode_truncate_unlocked(char *key, size_t key_size, off_t len)
 	else {
 		fd = open(p, O_RDWR, 0);
 		if (fd >= 0) {
-			r = fs_inode_dirty(fd, p);
+			/* the data is covered only when len is 0 */
+			r = fs_inode_dirty(fd, p, 0, 0);
 			fs_inode_flush_enq(key, key_size);
 			close(fd);
 		} else
@@ -1026,7 +1053,7 @@ count_cache(size_t limit)
 		return;
 	if (nftw(TOP_DIR, add_usage, NFTW_NOPENFD, FTW_PHYS) == -1)
 		log_error("%s: %s", diag, strerror(errno));
-	log_notice("%s: %lu bytes, limit %lu bytes", diag, cache_usage,
+	log_notice("%s: %ld bytes, limit %lu bytes", diag, cache_usage,
 		cache_limit);
 }
 
@@ -1140,6 +1167,21 @@ evict(char *key, size_t key_size, const char *p, size_t chunk_size)
 	utimensat(AT_FDCWD, p, times, AT_SYMLINK_NOFOLLOW);
 done:
 	usage_end(key, key_size, p, old);
+}
+
+/* evicts a chunk written with CHFS_O_CACHE unless it is dirty */
+void
+fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
+{
+	char *p = key_to_path(key, key_size);
+	size_t size;
+	int16_t flags;
+
+	if (p == NULL)
+		return;
+	if (get_metadata(p, &size, &flags) >= 0 && !(flags & CHFS_FS_DIRTY))
+		evict(key, key_size, p, chunk_size);
+	free(p);
 }
 
 int

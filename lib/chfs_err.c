@@ -38,7 +38,7 @@ chfs_set_errno(hg_return_t ret, int err, const char *diag)
 		errno = ENOTCONN;
 		break;
 	case KV_ERR_BULK_CREATE:
-	case KV_ERR_PARTIAL_READ:
+	case KV_ERR_IO:
 		log_notice("%s: %s", diag, kv_err_string(err));
 		errno = EIO;
 		break;
@@ -56,6 +56,7 @@ chfs_set_errno(hg_return_t ret, int err, const char *diag)
 		errno = EUCLEAN;
 		break;
 	case KV_ERR_NO_SPACE:
+	case KV_ERR_PARTIAL_WRITE:
 		errno = ENOSPC;
 		break;
 	case KV_ERR_UNKNOWN:

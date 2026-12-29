@@ -45,7 +45,9 @@ backend_write(char *dst, int flags, mode_t mode,
 		} else
 			r = KV_SUCCESS;
 		clock_gettime(CLOCK_REALTIME, &ts3);
-		close(fd);
+		/* an error such as quota may be reported at close */
+		if (close(fd) == -1 && r == KV_SUCCESS)
+			r = fs_err(-errno, diag);
 	}
 	clock_gettime(CLOCK_REALTIME, &ts4);
 
