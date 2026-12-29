@@ -2401,6 +2401,7 @@ chfs_pread_internal_async(int fd, char *buf, size_t size, off_t offset)
 	struct fd_table *tab = get_fd_table(fd);
 	char *path, *p;
 	int index, local_pos, pos, chunk_size, nchunks, i, err;
+	int save_err = KV_SUCCESS;
 	size_t psize, s, ss = 0, sss, may_hole;
 	struct {
 		size_t s;
@@ -2508,13 +2509,14 @@ chfs_pread_internal_async(int fd, char *buf, size_t size, off_t offset)
 			}
 			sss += s;
 			may_hole = req[i].s - s;
-		}
+		} else if (err != KV_ERR_NO_ENTRY && save_err == KV_SUCCESS)
+			save_err = err;
 		ss += req[i].s;
 	}
 	free(req);
 	free(p);
-	if (save_ret != HG_SUCCESS) {
-		chfs_set_errno(save_ret, KV_SUCCESS, diag);
+	if (save_ret != HG_SUCCESS || save_err != KV_SUCCESS) {
+		chfs_set_errno(save_ret, save_err, diag);
 		return (-1);
 	}
 	return (sss);

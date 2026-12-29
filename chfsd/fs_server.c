@@ -1,4 +1,6 @@
 #include <stdlib.h>
+#include <fcntl.h>
+#include <time.h>
 #include <margo.h>
 #include "config.h"
 #include "path.h"
@@ -271,6 +273,54 @@ is_in_backend(char *key, size_t key_size, size_t size, off_t offset,
 		&& offset + size <= sb.size);
 }
 
+/*
+ * returns 1 if an evicted chunk can be written by write_evicted().  The offset
+ * should not be larger than the size of the chunk, since the backend may have
+ * old data beyond the size
+ */
+static int
+is_writable_evicted(struct fs_stat *sb, off_t offset)
+{
+	return ((FLAGS_FROM_MODE(sb->mode) & CHFS_FS_EVICTED) &&
+		offset <= sb->size);
+}
+
+/*
+ * writes an evicted chunk to the backend without reading it back.  It is
+ * clean, so no flush writes older data after that.  The key should be locked
+ */
+static int
+write_evicted(char *key, size_t key_size, const void *buf, size_t *size,
+	off_t offset, struct fs_stat *sb)
+{
+	struct timespec times[2];
+	char *dst;
+	int r;
+
+	if (offset >= sb->chunk_size) {
+		*size = 0;
+		return (KV_SUCCESS);
+	}
+	if (offset + *size > sb->chunk_size)
+		*size = sb->chunk_size - offset;
+	dst = path_backend(key);
+	if (dst == NULL)
+		return (KV_ERR_IO);
+	r = backend_write(dst, O_WRONLY, MODE_MASK(sb->mode), buf, *size,
+		key_index(key, key_size) * sb->chunk_size + offset);
+	free(dst);
+	if (r == KV_ERR_PARTIAL_WRITE)
+		return (KV_ERR_NO_SPACE);
+	if (r == KV_SUCCESS && offset + *size > sb->size)
+		r = fs_inode_extend_evicted(key, key_size, offset + *size);
+	if (r == KV_SUCCESS) {
+		clock_gettime(CLOCK_REALTIME, &times[0]);
+		times[1] = times[0];
+		fs_inode_utimensat(key, key_size, times);
+	}
+	return (r);
+}
+
 static int
 fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	off_t offset, uint32_t emode, size_t chunk_size)
@@ -285,13 +335,29 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	 * a chunk only in the backend is read back unless the write covers
 	 * the whole chunk.  Otherwise, the rest of the chunk is hidden
 	 */
-	if (path_backend_root() && (offset > 0 || *size < chunk_size) &&
-		(fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS ||
-		 (FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED)))
-		r = backend_read_back_local(key, key_size, chunk_size);
+	if (path_backend_root() && (offset > 0 || *size < chunk_size)) {
+		r = fs_inode_stat(key, key_size, 1, &sb);
+		if (r == KV_SUCCESS && !(emode & CHFS_O_CACHE) &&
+			is_writable_evicted(&sb, offset) &&
+			fs_inode_is_over_limit(sb.chunk_size)) {
+			r = write_evicted(key, key_size, buf, size, offset,
+				&sb);
+			kv_unlock(key, key_size);
+			return (r);
+		}
+		if (r != KV_SUCCESS ||
+			(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED))
+			r = backend_read_back_local(key, key_size, chunk_size);
+	}
 	if (r == KV_SUCCESS)
 		r = fs_inode_write(key, key_size, buf, size, offset, emode,
 			chunk_size);
+	/* there is no space to cache an evicted chunk again */
+	if (r == KV_ERR_NO_SPACE && path_backend_root() &&
+		!(emode & CHFS_O_CACHE) &&
+		fs_inode_stat(key, key_size, 1, &sb) == KV_SUCCESS &&
+		is_writable_evicted(&sb, offset))
+		r = write_evicted(key, key_size, buf, size, offset, &sb);
 	over = r == KV_SUCCESS && path_backend_root() &&
 		fs_inode_is_over_limit(0);
 	/* chstagein.  The data is clean, and is not flushed */

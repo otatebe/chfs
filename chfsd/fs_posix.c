@@ -1184,6 +1184,23 @@ fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
 	free(p);
 }
 
+/* sets the size of an evicted chunk, which is larger than before */
+int
+fs_inode_extend_evicted(char *key, size_t key_size, size_t size)
+{
+	char *p = key_to_path(key, key_size);
+	int r;
+	static const char diag[] = "fs_inode_extend_evicted";
+
+	if (p == NULL)
+		return (KV_ERR_NO_MEMORY);
+	r = truncate(p, size + msize);
+	if (r == -1)
+		r = -errno;
+	free(p);
+	return (fs_err(r, diag));
+}
+
 int
 fs_inode_flush(void *key, size_t key_size)
 {

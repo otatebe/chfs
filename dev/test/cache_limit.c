@@ -38,6 +38,7 @@
 #define CHUNK		65536
 #define MAX_SIZE	(CHUNK * 8)
 #define NUM_FILES	100
+#define BASE_10		10
 
 /* sizes of the files, and changes of the files */
 static const int file_size[] = { 10, CHUNK, CHUNK * 3 / 2, CHUNK * 5 };
@@ -52,6 +53,8 @@ static const char *backend_dir;
 /* "" for the path relative to CHFS_SUBDIR_PATH */
 static const char *top_dir = "/";
 static int nerr;
+/* it is changed by the environment variable NUM_FILES */
+static int num_files = NUM_FILES;
 
 static void
 file_name(char *path, size_t size, int i)
@@ -179,13 +182,13 @@ update_all(void)
 	char path[4096], name[64];
 	int i, op, size;
 
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		op = i / NUM_SIZE % NUM_OP;
 		size = update(i, op, buf);
 		check(i, buf, size, op_name[op]);
 	}
 	chfs_sync();
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		op = i / NUM_SIZE % NUM_OP;
 		size = file_data(buf, i);
 		switch (op) {
@@ -214,7 +217,7 @@ update_all(void)
 		check_backend(i, buf, size, op == TRUNCATE || op == TRUNC_ZERO,
 			op_name[op]);
 	}
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		file_name(name, sizeof name, i);
 		_(chfs_unlink(name));
 		snprintf(path, sizeof path, "%s/%s", backend_dir, name);
@@ -225,7 +228,7 @@ update_all(void)
 		_(chfs_unlink(name));
 	}
 	chfs_sync();
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		file_name(name, sizeof name, i);
 		snprintf(path, sizeof path, "%s/%s", backend_dir, name);
 		unlink(path);
@@ -265,7 +268,7 @@ stage_in(void)
 	char path[4096], name[64];
 	int i, fd, size;
 
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		file_name(name, sizeof name, i);
 		size = file_data(buf, i);
 		snprintf(path, sizeof path, "%s/%s", backend_dir, name);
@@ -276,11 +279,30 @@ stage_in(void)
 		_(chfs_stagein(name));
 		check(i, buf, size, "stagein");
 	}
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		size = file_data(buf, i);
 		check(i, buf, size, "read after stagein");
 		check_backend(i, buf, size, 0, "stagein");
 	}
+}
+
+/* all the data is read, or it fails by EIO after a part of it is read */
+static void
+read_or_fail(int i, const char *buf, int size)
+{
+	static char rbuf[MAX_SIZE];
+	char path[64];
+	int fd, r, err, s = 0;
+
+	file_name(path, sizeof path, i);
+	fd = chfs_open(path, O_RDONLY);
+	assert(fd >= 0);
+	while ((r = chfs_pread(fd, rbuf + s, sizeof rbuf - s, s)) > 0)
+		s += r;
+	err = errno;
+	_(chfs_close(fd));
+	if ((r == -1 ? err != EIO : s != size) || memcmp(rbuf, buf, s) != 0)
+		error(i, "evicted", "read all", s, size);
 }
 
 /* chunk 0 of each file is read and written.  Some of them are evicted */
@@ -291,9 +313,10 @@ no_backend(void)
 	char path[64];
 	int i, fd, size, r, err, nevicted = 0;
 
-	for (i = 0; i < NUM_FILES; ++i) {
+	for (i = 0; i < num_files; ++i) {
 		file_name(path, sizeof path, i);
 		size = file_data(buf, i);
+		read_or_fail(i, buf, size);
 		if (size > CHUNK)
 			size = CHUNK;
 		fd = chfs_open(path, O_RDONLY);
@@ -318,7 +341,16 @@ no_backend(void)
 			error(i, "evicted", "truncate", 2, -1);
 		/* a write of the whole chunk does not need the old data */
 		memset(buf, 'X', CHUNK);
-		write_file(i, O_WRONLY, buf, CHUNK, 0);
+		fd = chfs_open(path, O_WRONLY);
+		assert(fd >= 0);
+		r = chfs_pwrite(fd, buf, CHUNK, 0);
+		if (r == CHUNK && chfs_fsync(fd) == -1)
+			r = -1;
+		err = errno;
+		chfs_close(fd);
+		/* the pool of pmemkv may be full */
+		if (r == -1 && err == ENOSPC)
+			continue;
 		fd = chfs_open(path, O_RDONLY);
 		assert(fd >= 0);
 		r = chfs_pread(fd, rbuf, CHUNK, 0);
@@ -339,7 +371,7 @@ no_space(int backend_full)
 	char path[64];
 	int i, fd, r = 0, err = 0;
 
-	for (i = 0; i < NUM_FILES * NUM_SIZE; ++i) {
+	for (i = 0; i < num_files * NUM_SIZE; ++i) {
 		file_name(path, sizeof path, i);
 		fd = chfs_create(path, O_WRONLY | O_CREAT, 0644);
 		assert(fd >= 0);
@@ -380,6 +412,8 @@ main(int argc, char *argv[])
 		return (2);
 	}
 	backend_dir = argv[2];
+	if (getenv("NUM_FILES") != NULL)
+		num_files = strtol(getenv("NUM_FILES"), NULL, BASE_10);
 	/* a relative path is the same in the backend and in CHFS */
 	if (strcmp(argv[1], "stagein") == 0) {
 		_(chdir(backend_dir));
@@ -399,7 +433,7 @@ main(int argc, char *argv[])
 		update_all();
 	else {
 		if (strcmp(argv[1], "write") == 0)
-			for (i = 0; i < NUM_FILES; ++i) {
+			for (i = 0; i < num_files; ++i) {
 				size = file_data(buf, i);
 				write_file(i, O_WRONLY | O_CREAT, buf, size,
 					0);
@@ -407,14 +441,14 @@ main(int argc, char *argv[])
 			}
 		else
 			chfs_sync();
-		for (i = 0; i < NUM_FILES; ++i) {
+		for (i = 0; i < num_files; ++i) {
 			size = file_data(buf, i);
 			check(i, buf, size, argv[1]);
 			if (strcmp(argv[1], "check") == 0)
 				check_backend(i, buf, size, 0, argv[1]);
 		}
 		if (strcmp(argv[1], "write") == 0)
-			write_backend_only(NUM_FILES);
+			write_backend_only(num_files);
 	}
 	_(chfs_term());
 	printf("%s: %d errors\n", argv[1], nerr);

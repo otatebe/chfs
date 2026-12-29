@@ -1,21 +1,30 @@
 #!/bin/sh
 
 # the data in the scratch directory is limited by the -s option.  The data over
-# the limit is only in the backend.  It is not supported by pmemkv
+# the limit is only in the backend.  In pmemkv, the limit is 70% of
+# the pool except the overhead of 32 MiB
 
 set -eux
 
 # chfsd is installed in sbin
 CHFSD=$(dirname $(command -v chfsctl))/../sbin/chfsd
 if ldd $CHFSD | grep -q pmemkv; then
-	echo skipped: pmemkv
-	exit 0
+	PMEMKV=1
+	LIMIT=50331648
+	LIMIT_UNIT=48MiB
+	# the data should be larger than the limit
+	export NUM_FILES=300
+	# the pool is not in persistent memory.  msync() for each write is slow
+	export PMEM_IS_PMEM_FORCE=1
+else
+	PMEMKV=0
+	LIMIT=1048576
+	LIMIT_UNIT=1MiB
 fi
 
 HOSTS=/tmp/cache-limit-hosts.$$
 SCR=/tmp/cache-limit-scr.$$
 BACK=/tmp/cache-limit-back.$$
-LIMIT=1048576
 # the metadata in each file, and the last block of the data
 FILE_SLACK=8192
 st=0
@@ -34,6 +43,8 @@ stop() {
 }
 # allocated size of the regular files
 check_usage() {
+	# the size of the pool is not changed
+	[ $PMEMKV = 0 ] || return 0
 	U=$(find $SCR -type f -printf '%b\n' | awk '{ s += $1 }
 		END { print s * 512 }')
 	N=$(find $SCR -type f | wc -l)
@@ -76,8 +87,8 @@ test/cache_limit update $BACK || st=1
 stop
 chfsctl -h $HOSTS -c $SCR clean
 
-# without a backend.  1MiB is the same as $LIMIT
-start -s 1MiB
+# without a backend.  $LIMIT_UNIT is the same as $LIMIT
+start -s $LIMIT_UNIT
 env -u CHFS_BACKEND_PATH test/cache_limit nospace || st=1
 check_usage
 stop
@@ -105,7 +116,7 @@ test/cache_limit write $BACK || st=1
 stop
 unset CHFS_BACKEND_PATH
 start
-test/cache_limit nobackend || st=1
+CHFS_ASYNC_ACCESS=1 test/cache_limit nobackend || st=1
 stop
 chfsctl -h $HOSTS -c $SCR clean
 
