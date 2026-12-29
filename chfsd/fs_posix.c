@@ -165,6 +165,33 @@ path_to_key(char *path)
 	return (d - path + 1);
 }
 
+/*
+ * chfsd opens a file in the scratch directory for each access, so the owner
+ * always has the read and write permissions of the file.  The permissions not
+ * in the mode of the file in CHFS are kept in the flags of the metadata.
+ * These flags are not sent to clients, see MODE_FLAGS
+ */
+#define FS_NO_READ	0x100
+#define FS_NO_WRITE	0x200
+
+static int16_t
+mode_to_flags(mode_t mode)
+{
+	return (((mode & S_IRUSR) ? 0 : FS_NO_READ) |
+		((mode & S_IWUSR) ? 0 : FS_NO_WRITE));
+}
+
+/* returns the mode in CHFS from that in the scratch directory */
+static mode_t
+chfs_mode(mode_t mode, int16_t flags)
+{
+	if (flags & FS_NO_READ)
+		mode &= ~S_IRUSR;
+	if (flags & FS_NO_WRITE)
+		mode &= ~S_IWUSR;
+	return (mode);
+}
+
 #define FS_XATTR_CHUNK_SIZE "user.chunk_size"
 #define FS_XATTR_CACHE_FLAGS "user.cache_flags"
 
@@ -388,25 +415,18 @@ has_backend(const char *key)
 	return (dst != NULL);
 }
 
-static int
-is_evicted(const char *p)
-{
-	size_t chunk_size;
-	int16_t flags;
-
-	return (get_metadata(p, &chunk_size, &flags) >= 0 &&
-		(flags & CHFS_FS_EVICTED));
-}
-
 int
 fs_inode_is_evicted(char *key, size_t key_size)
 {
 	char *p = key_to_path(key, key_size);
+	size_t chunk_size;
+	int16_t flags;
 	int r;
 
 	if (p == NULL)
 		return (0);
-	r = is_evicted(p);
+	r = get_metadata(p, &chunk_size, &flags) >= 0 &&
+		(flags & CHFS_FS_EVICTED);
 	free(p);
 	return (r);
 }
@@ -444,6 +464,7 @@ static int
 fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	int16_t *cache_flags, int *set_metadata_p)
 {
+	int16_t mode_flags = mode_to_flags(mode);
 	int fd, r = 0;
 
 	if ((flags & O_ACCMODE) == O_RDONLY) {
@@ -451,6 +472,7 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 		if (r < 0)
 			return (r);
 	}
+	mode |= S_IRUSR | S_IWUSR;
 	fd = open(path, flags, mode);
 	if (fd == -1 && ((flags & O_ACCMODE) != O_RDONLY)) {
 		fs_mkdir_parent(path, set_cache_flag);
@@ -460,15 +482,11 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	if (fd == -1)
 		return (-errno);
 	if (flags & O_CREAT) {
-		if ((mode & S_IWUSR) == 0)
-			chmod(path, mode | S_IWUSR);
-		r = set_metadata(path, *chunk_size, *cache_flags);
+		r = set_metadata(path, *chunk_size, *cache_flags | mode_flags);
 		if (r < 0)
 			close(fd);
 		else if (set_metadata_p)
 			*set_metadata_p = 1;
-		if ((mode & S_IWUSR) == 0)
-			chmod(path, mode);
 	}
 	return (r < 0 ? r : fd);
 }
@@ -638,7 +656,7 @@ fs_inode_stat(char *key, size_t key_size, uint32_t flag, struct fs_stat *st)
 	} else
 		st->chunk_size = 0;
 
-	st->mode = MODE_FLAGS(sb.st_mode, flags);
+	st->mode = MODE_FLAGS(chfs_mode(sb.st_mode, flags), flags);
 	st->uid = sb.st_uid;
 	st->gid = sb.st_gid;
 	st->size = sb.st_size;
@@ -719,10 +737,12 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 	}
 	/* an evicted chunk is read back */
 	if (r >= 0 && !does_create && (flags & CHFS_FS_CACHE) &&
-		is_evicted(p)) {
+		get_metadata(p, &chunk_size, &flags) >= 0 &&
+		(flags & CHFS_FS_EVICTED)) {
 		if (r < ss)
 			r = -ENOSPC;
-		else if ((r2 = set_metadata(p, chunk_size, CHFS_FS_CACHE)) < 0)
+		else if ((r2 = set_metadata(p, chunk_size,
+				flags & ~CHFS_FS_EVICTED)) < 0)
 			r = r2;
 	}
 	usage_end(key, key_size, p, old);
@@ -961,7 +981,7 @@ fs_inode_readdir(char *path, void (*cb)(struct dirent *, struct stat *, void *),
 	size_t size;
 	int16_t flags;
 	struct stat sb;
-	int r, r2;
+	int r, r2 = 0;
 	static const char diag[] = "fs_inode_readdir";
 
 	if (p == NULL)
@@ -984,8 +1004,12 @@ fs_inode_readdir(char *path, void (*cb)(struct dirent *, struct stat *, void *),
 			if (fstatat(dirfd(dp), dent->d_name, &sb,
 				AT_SYMLINK_NOFOLLOW))
 				continue;
-			if (S_ISREG(sb.st_mode))
+			if (S_ISREG(sb.st_mode)) {
 				sb.st_size -= msize;
+				if (r2 > 0)
+					sb.st_mode = chfs_mode(sb.st_mode,
+						flags);
+			}
 			/* d_name is changed to the name in CHFS */
 			path_to_key(dent->d_name);
 			cb(dent, &sb, arg);
@@ -1137,7 +1161,8 @@ fs_inode_flush_enq_dirty(void)
  * since the hole should not be read as the data after a crash
  */
 static void
-evict(char *key, size_t key_size, const char *p, size_t chunk_size)
+evict(char *key, size_t key_size, const char *p, size_t chunk_size,
+	int16_t flags)
 {
 	struct stat sb;
 	struct timespec times[2];
@@ -1145,10 +1170,11 @@ evict(char *key, size_t key_size, const char *p, size_t chunk_size)
 	int fd, r = 0;
 	static const char diag[] = "evict";
 
-	if (lstat(p, &sb) == -1 || sb.st_size <= msize)
+	/* the data cannot be read back without the read permission */
+	if (lstat(p, &sb) == -1 || sb.st_size <= msize || (flags & FS_NO_READ))
 		return;
 	old = usage_begin(key, key_size, p, diag);
-	if (set_metadata(p, chunk_size, CHFS_FS_CACHE | CHFS_FS_EVICTED) < 0)
+	if (set_metadata(p, chunk_size, flags | CHFS_FS_EVICTED) < 0)
 		goto done;
 	fd = open(p, O_WRONLY, 0);
 	if (fd == -1)
@@ -1161,7 +1187,7 @@ evict(char *key, size_t key_size, const char *p, size_t chunk_size)
 		close(fd);
 	}
 	if (r == -1)
-		set_metadata(p, chunk_size, CHFS_FS_CACHE);
+		set_metadata(p, chunk_size, flags);
 	times[0] = sb.st_atim;
 	times[1] = sb.st_mtim;
 	utimensat(AT_FDCWD, p, times, AT_SYMLINK_NOFOLLOW);
@@ -1180,7 +1206,7 @@ fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
 	if (p == NULL)
 		return;
 	if (get_metadata(p, &size, &flags) >= 0 && !(flags & CHFS_FS_DIRTY))
-		evict(key, key_size, p, chunk_size);
+		evict(key, key_size, p, chunk_size, flags);
 	free(p);
 }
 
@@ -1295,8 +1321,8 @@ regular_file:
 		if (r != sb.st_size - msize)
 			log_info("%s: %s: %d of %ld bytes read", diag, p, r,
 				sb.st_size - msize);
-		r = backend_write(dst, flags, sb.st_mode, buf, r,
-			index * chunk_size);
+		r = backend_write(dst, flags, chfs_mode(sb.st_mode,
+			cache_flags), buf, r, index * chunk_size);
 	}
 	free(buf);
 close_src_fd:
@@ -1315,10 +1341,12 @@ free_dst:
 			log_info("%s: %s: dirty flush", diag, p);
 			fs_inode_flush_enq(key, key_size);
 		} else {
-			r = set_metadata(p, chunk_size,
-			    (cache_flags & ~CHFS_FS_DIRTY) | CHFS_FS_CACHE);
+			cache_flags &= ~CHFS_FS_DIRTY;
+			cache_flags |= CHFS_FS_CACHE;
+			r = set_metadata(p, chunk_size, cache_flags);
 			if (r >= 0 && fs_inode_is_over_limit(0))
-				evict(key, key_size, p, chunk_size);
+				evict(key, key_size, p, chunk_size,
+					cache_flags);
 			r = fs_err(r, diag);
 		}
 		kv_unlock_flush(key, key_size);

@@ -117,6 +117,9 @@ sh ./test-no-space-nobackend.sh
 # the limit of the data in the scratch directory
 sh ./test-cache-limit.sh
 
+# files without the write permission
+sh ./test-read-only.sh
+
 # Mercury auto_sm
 sh ./test-auto-sm.sh
 

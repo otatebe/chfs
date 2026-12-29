@@ -37,6 +37,7 @@ dev/test/trunc
 dev/test/trunc_parallel
 dev/test/trunc_restart
 dev/test/cache_limit
+dev/test/read_only
 
 ## spack
 removed_la_files.txt

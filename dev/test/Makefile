@@ -2,7 +2,7 @@
 CFLAGS=$(shell pkg-config --cflags chfs) $(SANFLAGS)
 LIBS=$(shell pkg-config --libs chfs) $(SANFLAGS)
 
-all: test flush_error flush_race no_space_nobackend create_race trunc trunc_parallel trunc_restart cache_limit
+all: test flush_error flush_race no_space_nobackend create_race trunc trunc_parallel trunc_restart cache_limit read_only
 
 test: test.c
 	cc -O -Wall test.c -o test $(CFLAGS) $(LIBS)
@@ -31,5 +31,8 @@ trunc_restart: trunc_restart.c
 cache_limit: cache_limit.c
 	cc -O -Wall cache_limit.c -o cache_limit $(CFLAGS) $(LIBS)
 
+read_only: read_only.c
+	cc -O -Wall read_only.c -o read_only $(CFLAGS) $(LIBS)
+
 clean:;
-	rm -f test flush_error flush_race no_space_nobackend create_race trunc trunc_parallel trunc_restart cache_limit
+	rm -f test flush_error flush_race no_space_nobackend create_race trunc trunc_parallel trunc_restart cache_limit read_only
