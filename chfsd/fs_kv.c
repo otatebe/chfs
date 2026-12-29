@@ -176,7 +176,9 @@ fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
 	if (cache_limit == 0 ||
 		get_inode(key, key_size, &inode) != KV_SUCCESS)
 		return;
+	/* the data cannot be read back without the read permission */
 	if (!S_ISREG(MODE_MASK(inode.mode)) || inode.size == 0 ||
+		!(inode.mode & S_IRUSR) ||
 		(inode.flags & (CHFS_FS_DIRTY | CHFS_FS_EVICTED)))
 		return;
 	inode.flags |= CHFS_FS_EVICTED;

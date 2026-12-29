@@ -17,6 +17,37 @@
 #include "key.h"
 #include "log.h"
 
+#define OPEN_RETRY_MAX	10
+
+/*
+ * opens a file to write.  The mode of the file may not have the write
+ * permission, since it was checked when the file was opened in CHFS.  In this
+ * case, the permission is added during the open.  It is retried since another
+ * process that writes another chunk may remove the permission before the open
+ */
+static int
+backend_open(const char *dst, int flags, mode_t mode)
+{
+	struct stat sb;
+	int fd, i, save_errno;
+
+	fd = open(dst, flags, mode);
+	for (i = 0; fd == -1 && errno == EACCES && i < OPEN_RETRY_MAX; ++i) {
+		if (lstat(dst, &sb) == -1 || !S_ISREG(sb.st_mode) ||
+			chmod(dst, sb.st_mode | S_IWUSR) == -1) {
+			errno = EACCES;
+			break;
+		}
+		fd = open(dst, flags, mode);
+		save_errno = errno;
+		/* it may have the permission added by another process */
+		if (!(mode & S_IWUSR) || !(sb.st_mode & S_IWUSR))
+			chmod(dst, sb.st_mode & ~S_IWUSR);
+		errno = save_errno;
+	}
+	return (fd);
+}
+
 int
 backend_write(char *dst, int flags, mode_t mode,
 	const char *buf, size_t size, off_t off)
@@ -26,10 +57,10 @@ backend_write(char *dst, int flags, mode_t mode,
 	static const char diag[] = "backend_write";
 
 	clock_gettime(CLOCK_REALTIME, &ts1);
-	fd = open(dst, flags, mode);
+	fd = backend_open(dst, flags, mode);
 	if (fd == -1) {
 		fs_mkdir_parent(dst, NULL);
-		fd = open(dst, flags, mode);
+		fd = backend_open(dst, flags, mode);
 	}
 	clock_gettime(CLOCK_REALTIME, &ts2);
 	if (fd == -1)

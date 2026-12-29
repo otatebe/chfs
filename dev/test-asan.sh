@@ -50,6 +50,9 @@ sh ./test-flush-race.sh
 # the limit of the data in the scratch directory
 sh ./test-cache-limit.sh
 
+# files without the write permission
+sh ./test-read-only.sh
+
 # O_TRUNC of existing files
 sh ./test-trunc.sh
 

@@ -1575,6 +1575,19 @@ truncate_all(char *path, struct fs_stat *st, int chunk_size, int *errp)
 }
 
 /*
+ * returns 1 if the owner does not have the write permission.  Other users are
+ * not checked, since a file in chfsd belongs to the user of chfsd
+ */
+static int
+is_write_denied(const struct fs_stat *st)
+{
+	mode_t mode = MODE_MASK(st->mode);
+
+	return (S_ISREG(mode) && !(mode & S_IWUSR) && chfs_uid != 0 &&
+		st->uid == chfs_uid);
+}
+
+/*
  * With O_TRUNC, chunk_size is the new chunk size, or 0 not to change it.
  *
  * With O_APPEND, the file position is set to the end of the file only at
@@ -1632,6 +1645,13 @@ open_chunk_size(const char *path, int32_t flags, int chunk_size)
 			((flags & O_DIRECTORY) != 0)) {
 			free(p);
 			errno = ENOTDIR;
+			return (-1);
+		}
+		if (((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) &&
+			!(flags & O_PATH) && is_write_denied(&st)) {
+			log_info("%s: path=%s: read only", diag, p);
+			free(p);
+			errno = EACCES;
 			return (-1);
 		}
 		if (S_ISREG(MODE_MASK(st.mode)) && (flags & O_TRUNC) &&
@@ -2946,7 +2966,7 @@ chfs_access(const char *path, int mode)
 }
 
 static int
-chfs_truncate_internal(char *p, off_t len)
+chfs_truncate_internal(char *p, off_t len, int check)
 {
 	struct fs_stat sb;
 	size_t psize, index, local_len;
@@ -2973,6 +2993,10 @@ chfs_truncate_internal(char *p, off_t len)
 		chfs_set_errno(ret, err, diag);
 		if (errno == 0 && !S_ISREG(sb.mode))
 			errno = EINVAL;
+		return (-1);
+	}
+	if (check && is_write_denied(&sb)) {
+		errno = EACCES;
 		return (-1);
 	}
 	index = len / sb.chunk_size;
@@ -3002,7 +3026,7 @@ int
 chfs_truncate(const char *path, off_t len)
 {
 	char *p = canonical_fullpath(path);
-	int ret = chfs_truncate_internal(p, len);
+	int ret = chfs_truncate_internal(p, len, 1);
 
 	free(p);
 	return (ret);
@@ -3021,7 +3045,7 @@ chfs_ftruncate(int fd, off_t len)
 	}
 	/* flush dirty data and invalidate the buffer before truncation */
 	fd_flush(fd);
-	return (chfs_truncate_internal(tab->path, len));
+	return (chfs_truncate_internal(tab->path, len, 0));
 }
 
 static int
