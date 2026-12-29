@@ -1,4 +1,5 @@
 void kv_init(char *db_dir, char *engine, char *path, size_t size);
+size_t kv_pool_size(void);
 void kv_term();
 
 int kv_put(void *key, size_t key_size, void *value, size_t value_size);

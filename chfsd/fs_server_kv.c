@@ -47,6 +47,7 @@ fs_server_init_more(margo_instance_id mid, char *db_dir, size_t db_size,
 	if (db_size == 0)
 		db_size = DEFAULT_DB_SIZE;
 	kv_init(db_dir, "cmap", "kv.db", db_size);
+	fs_inode_init_limit();
 }
 
 void
@@ -61,46 +62,51 @@ struct read_rdma_cb_arg {
 	hg_addr_t addr;
 	hg_bulk_t bulk;
 	size_t value_size, offset;
+	int err;
 };
+
+static void
+push_rdma(struct read_rdma_cb_arg *a, void *v, size_t size)
+{
+	hg_bulk_t bulk;
+	hg_return_t ret;
+	static const char diag[] = "push_rdma";
+
+	if (a->value_size > size)
+		a->value_size = size;
+	if (a->value_size == 0)
+		return;
+	ret = margo_bulk_create(a->mid, 1, &v, &a->value_size,
+		HG_BULK_READ_ONLY, &bulk);
+	if (ret != HG_SUCCESS) {
+		log_error("%s (bulk_create): %s", diag,
+			HG_Error_to_string(ret));
+		a->err = KV_ERR_BULK_CREATE;
+		return;
+	}
+	ret = margo_bulk_transfer(a->mid, HG_BULK_PUSH, a->addr, a->bulk, 0,
+		bulk, 0, a->value_size);
+	if (ret != HG_SUCCESS) {
+		log_error("%s (bulk_transfer): %s", diag,
+			HG_Error_to_string(ret));
+		a->err = KV_ERR_BULK_TRANSFER;
+	}
+	ret = margo_bulk_free(bulk);
+	if (ret != HG_SUCCESS)
+		log_error("%s (bulk_free): %s", diag, HG_Error_to_string(ret));
+}
 
 void
 read_rdma_cb(const char *value, size_t value_size, void *arg)
 {
 	struct read_rdma_cb_arg *a = arg;
-	void *v = (void *)value;
-	struct inode *inode = v;
-	hg_bulk_t bulk;
-	hg_return_t ret;
-	static const char diag[] = "read_rdma_cb";
+	struct inode *inode = (void *)value;
 
-	if (value_size > fs_msize + inode->size)
-		value_size = fs_msize + inode->size;
-	if (a->offset >= value_size)
-		value_size = 0;
+	if (inode->flags & CHFS_FS_EVICTED)
+		a->err = KV_ERR_NO_ENTRY;
 	else
-		value_size -= a->offset;
-	if (value_size > a->value_size)
-		value_size = a->value_size;
-	if (value_size == 0)
-		goto finish;
-	v = (char *)v + a->offset;
-	ret = margo_bulk_create(a->mid, 1, &v, &value_size, HG_BULK_READ_ONLY,
-		&bulk);
-	if (ret != HG_SUCCESS) {
-		log_error("%s (bulk_create): %s", diag,
-			HG_Error_to_string(ret));
-		goto finish;
-	}
-	ret = margo_bulk_transfer(a->mid, HG_BULK_PUSH, a->addr, a->bulk, 0,
-		bulk, 0, value_size);
-	if (ret != HG_SUCCESS)
-		log_error("%s (bulk_transfer): %s", diag,
-			HG_Error_to_string(ret));
-	ret = margo_bulk_free(bulk);
-	if (ret != HG_SUCCESS)
-		log_error("%s (bulk_free): %s", diag, HG_Error_to_string(ret));
-finish:
-	a->value_size = value_size;
+		push_rdma(a, (char *)value + fs_msize + a->offset,
+			inode->size > a->offset ? inode->size - a->offset : 0);
 }
 
 static void
@@ -147,20 +153,27 @@ inode_read_rdma(hg_handle_t h)
 	} else {
 		a.mid = mid;
 		a.addr = client_addr;
-		a.offset = in.offset + fs_msize;
+		a.offset = in.offset;
 		a.bulk = in.value;
 		a.value_size = in.value_size;
+		a.err = KV_SUCCESS;
 		kv_lock(in.key.v, in.key.s, diag, in.value_size, in.offset);
 		out.err = kv_get_cb(in.key.v, in.key.s, read_rdma_cb, &a);
+		if (out.err == KV_SUCCESS)
+			out.err = a.err;
 		if (out.err == KV_ERR_NO_ENTRY) {
+			size_t cs;
 			char *bdata = backend_read_cache_local(
-				in.key.v, in.key.s, in.chunk_size, NULL, NULL);
+				in.key.v, in.key.s, in.chunk_size, NULL, &cs);
 
 			if (bdata != NULL) {
+				a.err = KV_SUCCESS;
+				push_rdma(&a, bdata + in.offset,
+					cs > in.offset ? cs - in.offset : 0);
 				free(bdata);
-				out.err = kv_get_cb(in.key.v, in.key.s,
-						read_rdma_cb, &a);
-			}
+				out.err = a.err;
+			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
+				out.err = KV_ERR_IO;
 		}
 		kv_unlock(in.key.v, in.key.s);
 		if (out.err == KV_SUCCESS)

@@ -12,6 +12,7 @@
 #include "profile.h"
 
 static pmemkv_db *db = NULL;
+static size_t pool_size;
 
 static int
 kv_err(int pmemkv_err)
@@ -91,7 +92,17 @@ kv_init(char *db_dir, char *engine, char *path, size_t size)
 free_p:
 	if (db == NULL)
 		log_fatal("%s: db is NULL", diag);
+	/* the size of an existing pool may be different from the argument */
+	pool_size = size;
+	if (stat(p, &sb) == 0 && S_ISREG(sb.st_mode))
+		pool_size = sb.st_size;
 	free(p);
+}
+
+size_t
+kv_pool_size(void)
+{
+	return (pool_size);
 }
 
 void
