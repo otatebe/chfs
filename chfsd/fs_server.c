@@ -47,7 +47,9 @@ fs_server_init(margo_instance_id mid, char *db_dir, size_t db_size, int timeout,
 	hg_id_t write_rpc, write_rdma_rpc, read_rpc, read_rdma_rpc = 0;
 	hg_id_t truncate_rpc, unlink_all_rpc, sync_rpc;
 
+	/* RPCs may be received before fs_server_init_more() returns */
 	env.mid = mid;
+	env.self = ring_get_self();
 	create_rpc = MARGO_REGISTER(mid, "inode_create", fs_create_in_t,
 		int32_t, inode_create);
 	stat_rpc = MARGO_REGISTER(mid, "inode_stat", fs_stat_in_t,
@@ -76,8 +78,6 @@ fs_server_init(margo_instance_id mid, char *db_dir, size_t db_size, int timeout,
 		write_rdma_rpc, read_rpc, read_rdma_rpc, copy_rdma_rpc,
 		truncate_rpc, remove_rpc, unlink_all_rpc, sync_rpc);
 	fs_server_init_more(mid, db_dir, db_size, niothreads);
-
-	env.self = ring_get_self();
 }
 
 void
@@ -239,13 +239,44 @@ destroy:
 }
 DEFINE_MARGO_RPC_HANDLER(inode_stat)
 
+/*
+ * writes a chunk back over the limit, which evicts the chunk.  If it fails,
+ * the chunk stays dirty and is retried by the flush threads, but the error
+ * such as no space or quota is reported so that the cache does not grow
+ */
+static int
+fs_write_back(char *key, size_t key_size)
+{
+	int r = fs_inode_flush(key, key_size);
+
+	switch (r) {
+	case KV_ERR_NO_ENTRY:		/* it is removed concurrently */
+	case KV_ERR_NO_BACKEND_PATH:	/* it is only in the cache */
+		return (KV_SUCCESS);
+	case KV_ERR_PARTIAL_WRITE:
+		return (KV_ERR_NO_SPACE);
+	default:
+		return (r);
+	}
+}
+
+/* returns 1 if the backend has the data written with CHFS_O_CACHE */
+static int
+is_in_backend(char *key, size_t key_size, size_t size, off_t offset,
+	size_t chunk_size)
+{
+	struct fs_stat sb;
+
+	return (backend_stat(key, key_size, chunk_size, 0, &sb) == KV_SUCCESS
+		&& offset + size <= sb.size);
+}
+
 static int
 fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	off_t offset, uint32_t emode, size_t chunk_size)
 {
 	struct fs_stat sb;
-	char *bdata;
-	int r;
+	int r = KV_SUCCESS, over;
 	static const char diag[] = "fs_write";
 
 	if (path_backend_root())
@@ -255,14 +286,22 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	 * the whole chunk.  Otherwise, the rest of the chunk is hidden
 	 */
 	if (path_backend_root() && (offset > 0 || *size < chunk_size) &&
-		fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS) {
-		bdata = backend_read_cache_local(key, key_size, chunk_size,
-			NULL, NULL);
-		free(bdata);
-	}
-	r = fs_inode_write(key, key_size, buf, size, offset, emode, chunk_size);
+		(fs_inode_stat(key, key_size, 1, &sb) != KV_SUCCESS ||
+		 (FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED)))
+		r = backend_read_back_local(key, key_size, chunk_size);
+	if (r == KV_SUCCESS)
+		r = fs_inode_write(key, key_size, buf, size, offset, emode,
+			chunk_size);
+	over = r == KV_SUCCESS && path_backend_root() &&
+		fs_inode_is_over_limit(0);
+	/* chstagein.  The data is clean, and is not flushed */
+	if (over && (emode & CHFS_O_CACHE) &&
+		is_in_backend(key, key_size, *size, offset, chunk_size))
+		fs_inode_evict(key, key_size, chunk_size);
 	if (path_backend_root())
 		kv_unlock(key, key_size);
+	if (over && !(emode & CHFS_O_CACHE))
+		r = fs_write_back(key, key_size);
 	return (r);
 }
 
@@ -493,7 +532,8 @@ inode_read(hg_handle_t h)
 					out.value.s = 0;
 				free(bdata);
 				out.err = KV_SUCCESS;
-			}
+			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
+				out.err = KV_ERR_IO;
 		}
 		if (path_backend_root())
 			kv_unlock(in.key.v, in.key.s);
@@ -597,7 +637,8 @@ inode_read_rdma(hg_handle_t h)
 					out.value_size = 0;
 				free(bdata);
 				out.err = KV_SUCCESS;
-			}
+			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
+				out.err = KV_ERR_IO;
 		}
 		if (path_backend_root())
 			kv_unlock(in.key.v, in.key.s);
@@ -755,6 +796,27 @@ destroy:
 }
 DEFINE_MARGO_RPC_HANDLER(inode_copy_rdma)
 
+static int
+fs_truncate(char *key, size_t key_size, off_t len)
+{
+	struct fs_stat sb;
+	int r = KV_SUCCESS;
+	static const char diag[] = "fs_truncate";
+
+	if (path_backend_root())
+		kv_lock(key, key_size, diag, len, 0);
+	/* the rest of an evicted chunk is necessary */
+	if (path_backend_root() && len > 0 &&
+		fs_inode_stat(key, key_size, 1, &sb) == KV_SUCCESS &&
+		(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED))
+		r = backend_read_back_local(key, key_size, sb.chunk_size);
+	if (r == KV_SUCCESS)
+		r = fs_inode_truncate(key, key_size, len);
+	if (path_backend_root())
+		kv_unlock(key, key_size);
+	return (r);
+}
+
 static void
 inode_truncate(hg_handle_t h)
 {
@@ -786,7 +848,7 @@ inode_truncate(hg_handle_t h)
 			err = KV_ERR_SERVER_DOWN;
 		}
 	} else {
-		err = fs_inode_truncate(in.key.v, in.key.s, in.len);
+		err = fs_truncate(in.key.v, in.key.s, in.len);
 		if (err == KV_ERR_NO_ENTRY) {
 			err = backend_stat(in.key.v, in.key.s, 0, 0, NULL);
 			if (err == KV_ERR_NO_BACKEND_PATH)

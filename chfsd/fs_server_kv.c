@@ -26,6 +26,8 @@ static char *self;
 #endif
 DECLARE_MARGO_RPC_HANDLER(inode_readdir)
 
+/* the size of the pool when it is not specified */
+#define DEFAULT_DB_SIZE	(1024UL * 1024 * 1024)
 
 void
 fs_server_init_more(margo_instance_id mid, char *db_dir, size_t db_size,
@@ -42,6 +44,8 @@ fs_server_init_more(margo_instance_id mid, char *db_dir, size_t db_size,
 		fs_readdir_out_t, inode_readdir);
 
 	fs_client_init_more_internal(read_rdma_rpc, readdir_rpc);
+	if (db_size == 0)
+		db_size = DEFAULT_DB_SIZE;
 	kv_init(db_dir, "cmap", "kv.db", db_size);
 }
 

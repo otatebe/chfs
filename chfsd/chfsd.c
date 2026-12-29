@@ -1,7 +1,11 @@
+#include <ctype.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <syslog.h>
 #include <sys/stat.h>
@@ -251,11 +255,55 @@ usage(char *prog_name)
 	exit(EXIT_FAILURE);
 }
 
+#define BASE_10		10
+#define UNIT_SI		1000
+#define UNIT_BINARY	1024
+
+/*
+ * parses a size like 1073741824, 1GiB, 1G (= 1GiB), and 1GB (= 10^9).
+ * Returns 0 on success, and -1 if it is invalid or too large
+ */
+static int
+parse_size(const char *str, size_t *size)
+{
+	static const char prefix[] = "KMGTPE";
+	const char *p;
+	char *s;
+	unsigned long long n;
+	int unit = UNIT_BINARY, power = 0;
+
+	if (!isdigit((unsigned char)*str))
+		return (-1);
+	errno = 0;
+	n = strtoull(str, &s, BASE_10);
+	if (errno != 0)
+		return (-1);
+	if (*s != '\0' && (p = strchr(prefix, toupper((unsigned char)*s)))) {
+		power = p - prefix + 1;
+		++s;
+		if (strcasecmp(s, "iB") == 0)
+			s += strlen(s);
+		else if (strcasecmp(s, "B") == 0)
+			unit = UNIT_SI;
+	}
+	if (strcasecmp(s, "B") == 0)
+		++s;
+	if (*s != '\0')
+		return (-1);
+	for (; power > 0; --power)
+		if (__builtin_mul_overflow(n, unit, &n))
+			return (-1);
+	if (n > SIZE_MAX)
+		return (-1);
+	*size = n;
+	return (0);
+}
+
 int
 main(int argc, char *argv[])
 {
 	char addr_str[PATH_MAX], *host_addr;
-	size_t addr_str_size = sizeof(addr_str), db_size = 1024 * 1024 * 1024;
+	size_t addr_str_size = sizeof(addr_str), db_size = 0;
 	hg_addr_t my_address;
 	pthread_t t;
 	static sigset_t sigset;
@@ -327,7 +375,11 @@ main(int argc, char *argv[])
 			pid_file = optarg;
 			break;
 		case 's':
-			db_size = atol(optarg);
+			if (parse_size(skip_space(optarg), &db_size) == -1) {
+				fprintf(stderr, "%s: invalid size: %s\n",
+					prog_name, optarg);
+				exit(EXIT_FAILURE);
+			}
 			break;
 		case 'S':
 			server_info_file = skip_space(optarg);

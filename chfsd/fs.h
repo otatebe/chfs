@@ -2,7 +2,10 @@ struct fs_stat;
 struct dirent;
 struct stat;
 
-void fs_inode_init(char *db_dir, int niothreads);
+int fs_inode_is_over_limit(size_t size);
+int fs_inode_is_evicted(char *key, size_t key_size);
+void fs_inode_evict(char *key, size_t key_size, size_t chunk_size);
+void fs_inode_init(char *db_dir, size_t db_size, int niothreads);
 int fs_inode_create(char *key, size_t key_size, uint32_t uid, uint32_t gid,
 	uint32_t mode, size_t chunk_size, const void *buf, size_t size);
 int fs_inode_create_stat(char *key, size_t key_size, struct fs_stat *st,

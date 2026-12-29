@@ -114,6 +114,9 @@ sh ./test-flush-retry.sh
 # no space without a backend
 sh ./test-no-space-nobackend.sh
 
+# the limit of the data in the scratch directory
+sh ./test-cache-limit.sh
+
 # Mercury auto_sm
 sh ./test-auto-sm.sh
 
