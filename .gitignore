@@ -40,6 +40,7 @@ dev/test/cache_limit
 dev/test/read_only
 dev/test/no_space
 dev/test/no_inode
+dev/test/no_space_both
 
 ## spack
 removed_la_files.txt

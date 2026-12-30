@@ -42,6 +42,7 @@ stop() {
 		echo $SCR: cannot unmount
 		exit 1
 	fi
+	! mountpoint -q $BACK || sudo umount $BACK
 	rm -rf $SCR $BACK
 }
 
@@ -62,6 +63,15 @@ run_no_inode() {
 	stop
 }
 
+# the backend directory is also a tmpfs of 8 MiB
+run_both() {
+	mkdir -p $BACK
+	sudo mount -t tmpfs -o size=8m,uid=$(id -u),gid=$(id -g) tmpfs $BACK
+	start "" 100
+	timeout 100 test/no_space_both $SCR $BACK || st=1
+	stop
+}
+
 hostname > $HOSTS
 
 # -U 100: only chfs_sync() and a write without space flush chunks
@@ -74,6 +84,7 @@ run 65536 3 1 10
 run 65536 0 1 100
 run_no_inode 0
 run_no_inode 1
+run_both
 
 rm -f $HOSTS
 exit $st
