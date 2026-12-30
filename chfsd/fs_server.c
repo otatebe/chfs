@@ -1,5 +1,8 @@
 #include <stdlib.h>
 #include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <margo.h>
 #include "config.h"
@@ -12,9 +15,11 @@
 #include "kv_err.h"
 #include "kv.h"
 #include "fs_types.h"
+#include "fs_err.h"
 #include "fs_rpc.h"
 #include "fs_hook.h"
 #include "fs.h"
+#include "file.h"
 #include "backend.h"
 #include "backend_local.h"
 #include "flush.h"
@@ -90,6 +95,43 @@ fs_server_term()
 }
 
 /*
+ * creates an inode in the backend when there is no space.  For a file, it
+ * returns KV_ERR_NO_SPACE also when it is created, since the client should
+ * remove the data of an existing chunk by truncate
+ */
+static int
+create_no_space(fs_create_in_t *in)
+{
+	mode_t mode = MODE_MASK(in->mode);
+	char *dst;
+	int r;
+	static const char diag[] = "create_no_space";
+
+	/* the data written with CHFS_O_CACHE is already in the backend */
+	if (FLAGS_FROM_MODE(in->mode) & CHFS_FS_CACHE)
+		return (KV_ERR_NO_SPACE);
+	if (S_ISREG(mode)) {
+		r = backend_write_key(in->key.v, mode, "", 0, 0);
+		return (r == KV_SUCCESS ? KV_ERR_NO_SPACE : r);
+	}
+	dst = path_backend(in->key.v);
+	if (dst == NULL)
+		return (KV_ERR_NO_SPACE);
+	if (S_ISDIR(mode))
+		r = fs_mkdir_p(dst, mode, NULL);
+	else {
+		r = symlink(in->value.v, dst);
+		if (r == -1 && errno == ENOENT) {
+			fs_mkdir_parent(dst, NULL);
+			r = symlink(in->value.v, dst);
+		}
+	}
+	r = r == -1 ? fs_err(-errno, diag) : KV_SUCCESS;
+	free(dst);
+	return (r);
+}
+
+/*
  * creates an inode.  With CHFS_S_EXCL, it fails if the inode exists in CHFS
  * or in the backend.  The lock is recursive, and is also taken by
  * fs_inode_create(), so only one of concurrent creates succeeds
@@ -110,10 +152,13 @@ inode_create_local(fs_create_in_t *in)
 		if (err == KV_SUCCESS)
 			err = KV_ERR_EXIST;
 	}
-	if (err == KV_ERR_NO_ENTRY || err == KV_ERR_NO_BACKEND_PATH)
+	if (err == KV_ERR_NO_ENTRY || err == KV_ERR_NO_BACKEND_PATH) {
 		err = fs_inode_create(in->key.v, in->key.s, in->uid, in->gid,
 			in->mode & ~CHFS_S_EXCL, in->chunk_size, in->value.v,
 			in->value.s);
+		if (err == KV_ERR_NO_SPACE)
+			err = create_no_space(in);
+	}
 	if (excl)
 		kv_unlock(in->key.v, in->key.s);
 	return (err);
@@ -714,7 +759,9 @@ inode_read(hg_handle_t h)
 				in.offset);
 		out.err = fs_inode_read(in.key.v, in.key.s, out.value.v,
 			&out.value.s, in.offset);
-		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY) {
+		/* the chunk size is 0 in readlink, which reads the backend */
+		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY &&
+			in.chunk_size > 0) {
 			size_t cs;
 			char *bdata = backend_read_cache_local(
 				in.key.v, in.key.s, in.chunk_size, NULL, &cs);

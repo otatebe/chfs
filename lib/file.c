@@ -81,14 +81,18 @@ fs_dirname(const char *path)
 	return (r);
 }
 
-void
+int
 fs_mkdir_parent(const char *path, int (*func)(const char *))
 {
 	char *d = fs_dirname(path);
+	int r = 0, save_errno;
 
 	if (d != NULL) {
 		/* fs_mkdir_p() may fail due to race condition */
-		fs_mkdir_p(d, 0755, func);
+		r = fs_mkdir_p(d, 0755, func);
+		save_errno = errno;
 		free(d);
+		errno = save_errno;
 	}
+	return (r);
 }

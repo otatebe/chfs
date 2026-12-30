@@ -460,6 +460,19 @@ set_cache_flag(const char *path)
 	return (set_metadata(path, 0, CHFS_FS_CACHE));
 }
 
+/*
+ * creates the parent directory.  It may be only in the backend.  Returns
+ * -ENOSPC if there is no space, otherwise the operation can be retried
+ */
+static int
+create_parent(const char *path, int (*func)(const char *))
+{
+	if (fs_mkdir_parent(path, func) == -1 &&
+		(errno == ENOSPC || errno == EDQUOT))
+		return (-ENOSPC);
+	return (0);
+}
+
 static int
 fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	int16_t *cache_flags, int *set_metadata_p)
@@ -475,7 +488,9 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	mode |= S_IRUSR | S_IWUSR;
 	fd = open(path, flags, mode);
 	if (fd == -1 && ((flags & O_ACCMODE) != O_RDONLY)) {
-		fs_mkdir_parent(path, set_cache_flag);
+		r = create_parent(path, set_cache_flag);
+		if (r < 0)
+			return (r);
 		flags |= O_CREAT;
 		fd = open(path, flags, mode);
 	}
@@ -535,8 +550,9 @@ fs_inode_create_unlocked(char *key, size_t key_size, uint32_t uid,
 	} else if (S_ISLNK(mode)) {
 		r = symlink(buf, p);
 		if (r == -1) {
-			fs_mkdir_parent(p, NULL);
-			r = symlink(buf, p);
+			r = create_parent(p, NULL);
+			if (r == 0)
+				r = symlink(buf, p);
 		}
 		if (r == -1)
 			r = -errno;
