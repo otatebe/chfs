@@ -53,6 +53,9 @@ sh ./test-cache-limit.sh
 # files without the write permission
 sh ./test-read-only.sh
 
+# no space in the scratch directory
+sh ./test-no-space.sh
+
 # O_TRUNC of existing files
 sh ./test-trunc.sh
 

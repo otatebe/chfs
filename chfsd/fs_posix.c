@@ -460,6 +460,19 @@ set_cache_flag(const char *path)
 	return (set_metadata(path, 0, CHFS_FS_CACHE));
 }
 
+/*
+ * creates the parent directory.  It may be only in the backend.  Returns
+ * -ENOSPC if there is no space, otherwise the operation can be retried
+ */
+static int
+create_parent(const char *path, int (*func)(const char *))
+{
+	if (fs_mkdir_parent(path, func) == -1 &&
+		(errno == ENOSPC || errno == EDQUOT))
+		return (-ENOSPC);
+	return (0);
+}
+
 static int
 fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	int16_t *cache_flags, int *set_metadata_p)
@@ -474,8 +487,10 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	}
 	mode |= S_IRUSR | S_IWUSR;
 	fd = open(path, flags, mode);
-	if (fd == -1 && ((flags & O_ACCMODE) != O_RDONLY)) {
-		fs_mkdir_parent(path, set_cache_flag);
+	if (fd == -1 && errno == ENOENT && (flags & O_ACCMODE) != O_RDONLY) {
+		r = create_parent(path, set_cache_flag);
+		if (r < 0)
+			return (r);
 		flags |= O_CREAT;
 		fd = open(path, flags, mode);
 	}
@@ -483,9 +498,11 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 		return (-errno);
 	if (flags & O_CREAT) {
 		r = set_metadata(path, *chunk_size, *cache_flags | mode_flags);
-		if (r < 0)
+		if (r < 0) {
 			close(fd);
-		else if (set_metadata_p)
+			/* do not leave a chunk without the metadata */
+			unlink(path);
+		} else if (set_metadata_p)
 			*set_metadata_p = 1;
 	}
 	return (r < 0 ? r : fd);
@@ -533,8 +550,9 @@ fs_inode_create_unlocked(char *key, size_t key_size, uint32_t uid,
 	} else if (S_ISLNK(mode)) {
 		r = symlink(buf, p);
 		if (r == -1) {
-			fs_mkdir_parent(p, NULL);
-			r = symlink(buf, p);
+			r = create_parent(p, NULL);
+			if (r == 0)
+				r = symlink(buf, p);
 		}
 		if (r == -1)
 			r = -errno;
@@ -735,6 +753,9 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 			fs_inode_flush_enq(key, key_size);
 		close(fd);
 	}
+	/* an empty chunk hides the data in the backend */
+	if (r == -ENOSPC && does_create && (flags & CHFS_FS_CACHE))
+		unlink(p);
 	/* an evicted chunk is read back */
 	if (r >= 0 && !does_create && (flags & CHFS_FS_CACHE) &&
 		get_metadata(p, &chunk_size, &flags) >= 0 &&
@@ -1195,18 +1216,27 @@ done:
 	usage_end(key, key_size, p, old);
 }
 
-/* evicts a chunk written with CHFS_O_CACHE unless it is dirty */
+/*
+ * evicts a chunk unless it is dirty.  A chunk without data is also marked as
+ * evicted for the following write to the backend.  evict() does not mark it,
+ * since an empty chunk is not evicted by the flush
+ */
 void
 fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
 {
 	char *p = key_to_path(key, key_size);
 	size_t size;
+	struct stat sb;
 	int16_t flags;
 
 	if (p == NULL)
 		return;
-	if (get_metadata(p, &size, &flags) >= 0 && !(flags & CHFS_FS_DIRTY))
-		evict(key, key_size, p, chunk_size, flags);
+	if (get_metadata(p, &size, &flags) >= 0 && !(flags & CHFS_FS_DIRTY)) {
+		if (lstat(p, &sb) == 0 && sb.st_size == msize)
+			set_metadata(p, size, flags | CHFS_FS_EVICTED);
+		else
+			evict(key, key_size, p, size, flags);
+	}
 	free(p);
 }
 
@@ -1265,25 +1295,17 @@ fs_inode_flush(void *key, size_t key_size)
 		goto regular_file;
 
 	if (S_ISDIR(sb.st_mode))
-		r = fs_mkdir_p(dst, sb.st_mode, NULL);
+		r = backend_mkdir(dst, sb.st_mode);
 	else if (S_ISLNK(sb.st_mode)) {
-		r = readlink(p, sym_buf, sizeof sym_buf);
-		if (r > 0) {
+		r = readlink(p, sym_buf, sizeof(sym_buf) - 1);
+		if (r == -1)
+			r = fs_err(-errno, diag);
+		else {
 			sym_buf[r] = '\0';
-			r = symlink(sym_buf, dst);
-			if (r == -1) {
-				fs_mkdir_parent(dst, NULL);
-				r = symlink(sym_buf, dst);
-			}
+			r = backend_symlink(sym_buf, dst);
 		}
-	} else {
+	} else
 		r = KV_ERR_NOT_SUPPORTED;
-		goto free_dst;
-	}
-	if (r == -1)
-		r = fs_err(-errno, diag);
-	else
-		r = KV_SUCCESS;
 	goto free_dst;
 
 regular_file:

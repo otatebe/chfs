@@ -83,20 +83,31 @@ backend_read_cache_local(char *path, size_t psize, size_t chunk_size,
 
 /*
  * reads the data of a chunk back before a part of it is changed, where the
- * chunk is evicted or does not exist.  It is cached also over the limit
+ * chunk is evicted or does not exist.  It is cached also over the limit.
+ * Returns KV_ERR_NO_SPACE if the backend has the data but it is not cached,
+ * by no space or since it cannot be read.  Then, the chunk should not be
+ * created, since the rest of the data in the backend would be lost
  */
 int
 backend_read_back_local(char *path, size_t psize, size_t chunk_size)
 {
-	struct fs_stat st;
+	struct fs_stat st, sb;
 	size_t s;
-	char *buf = backend_read_local(path, psize, chunk_size, &st, &s);
+	char *buf;
+	int r;
 
+	/* it is set by backend_read_local() if the backend has the chunk */
+	st.size = 0;
+	buf = backend_read_local(path, psize, chunk_size, &st, &s);
 	if (buf != NULL) {
 		backend_cache_local(path, psize, buf, s, &st, chunk_size);
 		free(buf);
 	}
-	if (!fs_inode_is_evicted(path, psize))
+	r = fs_inode_stat(path, psize, 1, &sb);
+	if (r == KV_SUCCESS && !(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED))
 		return (KV_SUCCESS);
-	return (buf == NULL ? KV_ERR_IO : KV_ERR_NO_SPACE);
+	if (st.size > 0)
+		return (KV_ERR_NO_SPACE);
+	/* the data of an evicted chunk is lost, or it is a new chunk */
+	return (r == KV_SUCCESS ? KV_ERR_IO : KV_SUCCESS);
 }

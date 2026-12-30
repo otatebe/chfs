@@ -120,6 +120,9 @@ sh ./test-cache-limit.sh
 # files without the write permission
 sh ./test-read-only.sh
 
+# no space in the scratch directory
+sh ./test-no-space.sh
+
 # Mercury auto_sm
 sh ./test-auto-sm.sh
 
