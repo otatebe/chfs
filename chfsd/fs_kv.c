@@ -597,21 +597,11 @@ flush_cb(const char *value, size_t value_size, void *arg)
 		goto regular_file;
 
 	if (S_ISDIR(mode))
-		r = fs_mkdir_p(a->dst, mode, NULL);
-	else if (S_ISLNK(mode)) {
-		r = symlink(value + fs_msize, a->dst);
-		if (r == -1) {
-			fs_mkdir_parent(a->dst, NULL);
-			r = symlink(value + fs_msize, a->dst);
-		}
-	} else {
-		r = KV_ERR_NOT_SUPPORTED;
-		goto done;
-	}
-	if (r == -1)
-		r = fs_err(-errno, diag);
+		r = backend_mkdir(a->dst, mode);
+	else if (S_ISLNK(mode))
+		r = backend_symlink(value + fs_msize, a->dst);
 	else
-		r = KV_SUCCESS;
+		r = KV_ERR_NOT_SUPPORTED;
 	goto done;
 
 regular_file:
