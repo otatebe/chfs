@@ -1216,7 +1216,11 @@ done:
 	usage_end(key, key_size, p, old);
 }
 
-/* evicts a chunk written with CHFS_O_CACHE unless it is dirty */
+/*
+ * evicts a chunk unless it is dirty.  A chunk without data is also marked as
+ * evicted for the following write to the backend.  evict() does not mark it,
+ * since an empty chunk is not evicted by the flush
+ */
 void
 fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
 {
@@ -1291,25 +1295,17 @@ fs_inode_flush(void *key, size_t key_size)
 		goto regular_file;
 
 	if (S_ISDIR(sb.st_mode))
-		r = fs_mkdir_p(dst, sb.st_mode, NULL);
+		r = backend_mkdir(dst, sb.st_mode);
 	else if (S_ISLNK(sb.st_mode)) {
-		r = readlink(p, sym_buf, sizeof sym_buf);
-		if (r > 0) {
+		r = readlink(p, sym_buf, sizeof(sym_buf) - 1);
+		if (r == -1)
+			r = fs_err(-errno, diag);
+		else {
 			sym_buf[r] = '\0';
-			r = symlink(sym_buf, dst);
-			if (r == -1) {
-				fs_mkdir_parent(dst, NULL);
-				r = symlink(sym_buf, dst);
-			}
+			r = backend_symlink(sym_buf, dst);
 		}
-	} else {
+	} else
 		r = KV_ERR_NOT_SUPPORTED;
-		goto free_dst;
-	}
-	if (r == -1)
-		r = fs_err(-errno, diag);
-	else
-		r = KV_SUCCESS;
 	goto free_dst;
 
 regular_file:

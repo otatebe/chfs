@@ -122,6 +122,30 @@ backend_write_key(const char *key, mode_t mode,
 	return (r);
 }
 
+int
+backend_mkdir(char *dst, mode_t mode)
+{
+	static const char diag[] = "backend_mkdir";
+
+	if (fs_mkdir_p(dst, mode, NULL) == -1)
+		return (fs_err(-errno, diag));
+	return (KV_SUCCESS);
+}
+
+int
+backend_symlink(const char *target, const char *dst)
+{
+	int r;
+	static const char diag[] = "backend_symlink";
+
+	r = symlink(target, dst);
+	if (r == -1 && errno == ENOENT) {
+		fs_mkdir_parent(dst, NULL);
+		r = symlink(target, dst);
+	}
+	return (r == -1 ? fs_err(-errno, diag) : KV_SUCCESS);
+}
+
 /* removes the data of the backend file if it exists */
 int
 backend_truncate(const char *dst)

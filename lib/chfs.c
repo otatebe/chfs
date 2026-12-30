@@ -2795,8 +2795,8 @@ chfs_readlink(const char *path, char *buf, size_t size)
 		errno = EINVAL;
 		return (-1);
 	}
-	/* chunk size 0 not to read the file that the symlink refers to */
-	ret = chfs_rpc_inode_read(p, psize, buf, &s, 0, 0, &err);
+	ret = chfs_rpc_inode_read(p, psize, buf, &s, 0, CHUNK_SIZE_READLINK,
+		&err);
 	if (ret == HG_SUCCESS && err == KV_ERR_NO_ENTRY &&
 		((bp = path_backend(p)) != NULL)) {
 		s = readlink(bp, buf, size);

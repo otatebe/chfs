@@ -130,3 +130,9 @@ typedef struct {
 
 /* in the mode of the create RPC.  It fails if the file exists */
 #define CHFS_S_EXCL		(1U << 31)
+
+/*
+ * the chunk size of the read RPC for readlink.  chfsd does not read the
+ * backend, since the file that the symlink refers to would be read
+ */
+#define CHUNK_SIZE_READLINK	0
