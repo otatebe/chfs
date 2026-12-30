@@ -487,7 +487,7 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 	}
 	mode |= S_IRUSR | S_IWUSR;
 	fd = open(path, flags, mode);
-	if (fd == -1 && ((flags & O_ACCMODE) != O_RDONLY)) {
+	if (fd == -1 && errno == ENOENT && (flags & O_ACCMODE) != O_RDONLY) {
 		r = create_parent(path, set_cache_flag);
 		if (r < 0)
 			return (r);

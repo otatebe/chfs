@@ -18,6 +18,9 @@
  * changed in CHFS and in the backend.
  *
  * stagein: a read-only file in the backend is staged in, and is not changed.
+ *
+ * A file in the backend without the read permission is partially written.  The
+ * rest of the data is not changed.
  */
 
 #define CHUNK		65536
@@ -142,6 +145,39 @@ test_mode(mode_t mode)
 }
 
 static void
+test_unreadable(void)
+{
+	const off_t off[] = { 1000, 1010, CHUNK + 50, 2 * CHUNK - 1 };
+	char bpath[4096];
+	int fd, i;
+
+	/* root can read any file */
+	if (getuid() == 0)
+		return;
+	snprintf(path, sizeof path, "/test-read-only-unreadable");
+	snprintf(bpath, sizeof bpath, "%s%s", backend_dir, path);
+	fd = open(bpath, O_WRONLY | O_CREAT, 0200);
+	CHECK(fd >= 0);
+	CHECK(write(fd, data, SIZE) == SIZE);
+	close(fd);
+
+	fd = chfs_open(path, O_WRONLY);
+	CHECK(fd >= 0);
+	for (i = 0; i < sizeof off / sizeof off[0]; ++i) {
+		data[off[i]] = 'Y';
+		CHECK(chfs_pwrite(fd, data + off[i], 1, off[i]) == 1);
+		CHECK(chfs_fsync(fd) == 0);
+	}
+	CHECK(chfs_close(fd) == 0);
+	chfs_sync();
+	CHECK(chmod(bpath, 0600) == 0);
+	check_backend(0600, SIZE);
+	/* it may be only in the backend */
+	chfs_unlink(path);
+	unlink(bpath);
+}
+
+static void
 test_stage_in(void)
 {
 	const mode_t mode = 0444;
@@ -182,9 +218,12 @@ main(int argc, char *argv[])
 		data[i] = 'a' + i / 7 % 26;
 	if (stage_in)
 		test_stage_in();
-	else
+	else {
 		for (i = 0; i < NUM_MODES; ++i)
 			test_mode(modes[i]);
+		if (backend_dir != NULL)
+			test_unreadable();
+	}
 	chfs_term();
 	printf("read_only: %d errors\n", nerr);
 	return (nerr > 0);

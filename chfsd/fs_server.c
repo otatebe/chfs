@@ -303,6 +303,17 @@ is_in_backend(char *key, size_t key_size, size_t size, off_t offset,
 		&& offset + size <= sb.size);
 }
 
+/* returns 1 if a write replaces all data of the chunk in the backend */
+static int
+is_replacing_backend(char *key, size_t key_size, size_t size, off_t offset,
+	size_t chunk_size)
+{
+	struct fs_stat sb;
+
+	return (offset == 0 && backend_stat(key, key_size, chunk_size, 0, &sb)
+		== KV_SUCCESS && size >= sb.size);
+}
+
 /*
  * returns 1 if an evicted chunk can be written by write_evicted().  The offset
  * should not be larger than the size of the chunk, since the backend may have
@@ -407,7 +418,10 @@ evict_chunk(char *key, size_t key_size, int is_new, struct fs_stat *sb)
 	return (r);
 }
 
-/* creates a clean chunk without data to keep the metadata */
+/*
+ * creates a clean chunk without data to keep the metadata.  If an empty chunk
+ * exists, it is no longer evicted
+ */
 static int
 create_empty_chunk(char *key, size_t key_size, uint32_t emode,
 	size_t chunk_size, struct fs_stat *sb)
@@ -479,9 +493,13 @@ write_no_space(char *key, size_t key_size, const void *buf, size_t *size,
 		r = create_empty_chunk(key, key_size, emode, chunk_size, &sb);
 	if (r == KV_SUCCESS)
 		r = evict_chunk(key, key_size, is_new || created, &sb);
-	if (r == KV_SUCCESS)
+	if (r == KV_SUCCESS) {
 		r = write_evicted_fill(key, key_size, buf, size, offset, &sb);
-	else
+		/* an empty chunk is not evicted, since it cannot be read */
+		if (r != KV_SUCCESS && !created && sb.size == 0)
+			create_empty_chunk(key, key_size, emode, chunk_size,
+				&sb);
+	} else
 		r = KV_ERR_NO_SPACE;
 	/* the client creates the file in the backend */
 	if (r == KV_ERR_NO_ENTRY)
@@ -533,6 +551,10 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 		is_new = r != KV_SUCCESS;
 		if (is_new || (FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED))
 			r = backend_read_back_local(key, key_size, chunk_size);
+		/* the data that cannot be read back is not necessary */
+		if (r == KV_ERR_NO_SPACE && is_new && is_replacing_backend(key,
+			key_size, *size, offset, chunk_size))
+			r = KV_SUCCESS;
 	}
 	if (r == KV_SUCCESS)
 		r = fs_inode_write(key, key_size, buf, size, offset, emode,
