@@ -40,7 +40,8 @@ chfuse_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
 	int ret;
 
 	printf("getattr: %s\n", path);
-	ret = chfs_stat(path, st);
+	/* a symlink is followed by the kernel */
+	ret = chfs_lstat(path, st);
 	if (ret == -1)
 		return (-errno);
 	/* FUSE requires at least 8 bytes for a directory */
@@ -242,7 +243,8 @@ chfuse_readlink(const char *path, char *buf, size_t size)
 	int ret;
 
 	printf("readlink: %s\n", path);
-	ret = chfs_readlink(path, buf, size);
+	/* the size includes the terminating null character */
+	ret = chfs_readlink(path, buf, size - 1);
 	if (ret == -1)
 		return (-errno);
 	buf[ret] = '\0';

@@ -34,10 +34,10 @@ chfsctl - manage CHFS servers
 : specifies the number of flush threads.  Default is 1.
 
 -p protocol
-: specifies a protocol like sm, sockets, tcp, and verbs.  Default is sockets.
+: specifies a protocol like sm, sockets, tcp, and verbs.  Default is tcp.
 
 -s db_size
-: specifies a database size.  This option is only effective when using the pmemkv and fsdax.  Default is 1 GiB.
+: specifies a database size in bytes for each server.  A suffix of KiB, MiB, GiB, TiB (powers of 1024), or KB, MB, GB, TB (powers of 1000) can be used, like 100GiB.  K, M, G and T are the same as KiB, MiB, GiB and TiB.  When using the pmemkv and fsdax, it is the size of the pool.  Default is 1 GiB.  Otherwise, it is the limit of the data in the scratch directory.  Default is no limit.  See chfsd(8) for details.
 
 -C
 : specifies CPU socket number to execute.
@@ -64,7 +64,15 @@ chfsctl - manage CHFS servers
 : exports the specified environment variable.  This option can be specified multiple times.
 
 -O chfsd_options
-: specifies options for chfsd.
+: specifies options for chfsd.  Multiple options should be specified in a single argument such as -O "-L debug -T 8".  When this option is specified multiple times, only the last one is effective.  The following chfsd options are not specified by chfsctl and are often used.  See chfsd(8) for details.
+
+        -a                    uses shared memory within a node (Mercury auto_sm)
+        -L log_priority       maximum log priority to report.  Default is notice.
+        -H heartbeat_interval interval of heartbeat in seconds.  Default is 60.
+        -T nthreads           number of threads.  Default is 4.
+        -t RPC_timeout_msec   timeout for RPC in milliseconds.  Default is 30000.
+        -U flush_interval     flush interval in seconds.  Default is 1.
+        -I niothreads         number of I/O threads for ABT-IO.  Default is 2.
 
 -o fuse_options
 : specifies comma-separated mount options for chfuse such as allow_root and allow_other.  This option can be specified multiple times.
@@ -74,6 +82,9 @@ chfsctl - manage CHFS servers
 
 -NUMACTL options
 : specifies options for numactl.
+
+-wrapper chfsd_wrapper
+: executes chfsd_wrapper in the directory of chfsd instead of chfsd.  It is a script that executes chfsd with the arguments given by chfsctl, e.g., chfsd-sirius for the SIRIUS (PACS12.0) Supercomputer at University of Tsukuba.
 
 # EXAMPLES
 Here is an example to execute chfsd on host listed in hostfile, which utilizes the devdax device /dev/dax0.0.  /back/end/dir is a target directory to be cached from and flushed to automatically on the backend file system.  It is mounted at /tmp/chfs on every node.

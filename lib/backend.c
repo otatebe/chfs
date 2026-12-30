@@ -17,6 +17,37 @@
 #include "key.h"
 #include "log.h"
 
+#define OPEN_RETRY_MAX	10
+
+/*
+ * opens a file to write.  The mode of the file may not have the write
+ * permission, since it was checked when the file was opened in CHFS.  In this
+ * case, the permission is added during the open.  It is retried since another
+ * process that writes another chunk may remove the permission before the open
+ */
+static int
+backend_open(const char *dst, int flags, mode_t mode)
+{
+	struct stat sb;
+	int fd, i, save_errno;
+
+	fd = open(dst, flags, mode);
+	for (i = 0; fd == -1 && errno == EACCES && i < OPEN_RETRY_MAX; ++i) {
+		if (lstat(dst, &sb) == -1 || !S_ISREG(sb.st_mode) ||
+			chmod(dst, sb.st_mode | S_IWUSR) == -1) {
+			errno = EACCES;
+			break;
+		}
+		fd = open(dst, flags, mode);
+		save_errno = errno;
+		/* it may have the permission added by another process */
+		if (!(mode & S_IWUSR) || !(sb.st_mode & S_IWUSR))
+			chmod(dst, sb.st_mode & ~S_IWUSR);
+		errno = save_errno;
+	}
+	return (fd);
+}
+
 int
 backend_write(char *dst, int flags, mode_t mode,
 	const char *buf, size_t size, off_t off)
@@ -26,10 +57,10 @@ backend_write(char *dst, int flags, mode_t mode,
 	static const char diag[] = "backend_write";
 
 	clock_gettime(CLOCK_REALTIME, &ts1);
-	fd = open(dst, flags, mode);
+	fd = backend_open(dst, flags, mode);
 	if (fd == -1) {
 		fs_mkdir_parent(dst, NULL);
-		fd = open(dst, flags, mode);
+		fd = backend_open(dst, flags, mode);
 	}
 	clock_gettime(CLOCK_REALTIME, &ts2);
 	if (fd == -1)
@@ -45,7 +76,9 @@ backend_write(char *dst, int flags, mode_t mode,
 		} else
 			r = KV_SUCCESS;
 		clock_gettime(CLOCK_REALTIME, &ts3);
-		close(fd);
+		/* an error such as quota may be reported at close */
+		if (close(fd) == -1 && r == KV_SUCCESS)
+			r = fs_err(-errno, diag);
 	}
 	clock_gettime(CLOCK_REALTIME, &ts4);
 
@@ -74,15 +107,54 @@ backend_write_key(const char *key, mode_t mode,
 	int r;
 	static const char diag[] = "backend_write_key";
 
+	/*
+	 * it is called when there is no space in chfsd.  Without a backend,
+	 * it is reported as no space
+	 */
 	dst = path_backend(key);
 	if (dst == NULL) {
-		r = KV_ERR_NO_BACKEND_PATH;
-		log_debug("%s: %s", diag, kv_err_string(r));
-		return (r);
+		log_debug("%s: %s", diag,
+			kv_err_string(KV_ERR_NO_BACKEND_PATH));
+		return (KV_ERR_NO_SPACE);
 	}
 	r = backend_write(dst, O_WRONLY|O_CREAT, mode, buf, size, off);
 	free(dst);
 	return (r);
+}
+
+int
+backend_mkdir(char *dst, mode_t mode)
+{
+	static const char diag[] = "backend_mkdir";
+
+	if (fs_mkdir_p(dst, mode, NULL) == -1)
+		return (fs_err(-errno, diag));
+	return (KV_SUCCESS);
+}
+
+int
+backend_symlink(const char *target, const char *dst)
+{
+	int r;
+	static const char diag[] = "backend_symlink";
+
+	r = symlink(target, dst);
+	if (r == -1 && errno == ENOENT) {
+		fs_mkdir_parent(dst, NULL);
+		r = symlink(target, dst);
+	}
+	return (r == -1 ? fs_err(-errno, diag) : KV_SUCCESS);
+}
+
+/* removes the data of the backend file if it exists */
+int
+backend_truncate(const char *dst)
+{
+	static const char diag[] = "backend_truncate";
+
+	if (truncate(dst, 0) == -1 && errno != ENOENT)
+		return (fs_err(-errno, diag));
+	return (KV_SUCCESS);
 }
 
 int

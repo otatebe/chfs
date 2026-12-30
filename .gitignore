@@ -26,9 +26,21 @@ doc/chstagein.1
 pkgconfig/chfs.pc
 *~
 /build
+/build-*
 
 dev/test/test
 dev/test/flush_error
+dev/test/flush_race
+dev/test/no_space_nobackend
+dev/test/create_race
+dev/test/trunc
+dev/test/trunc_parallel
+dev/test/trunc_restart
+dev/test/cache_limit
+dev/test/read_only
+dev/test/no_space
+dev/test/no_inode
+dev/test/no_space_both
 
 ## spack
 removed_la_files.txt
@@ -150,3 +162,4 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
+dev/ompi-install.tar

@@ -32,7 +32,7 @@ CHFS_ASYNC_ACCESS
 : set 1 to enable asynchronous accesses.  Default is 0.
 
 CHFS_BUF_SIZE
-: buffer size.  Default is 0.
+: buffer size.  It is not smaller than the chunk size of a file.  Default is the chunk size of a file.
 
 CHFS_LOOKUP_LOCAL
 : set 1 to connect to a local chfsd only.

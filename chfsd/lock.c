@@ -24,21 +24,31 @@ static struct {
 	size_t key_size;
 	struct timespec lock, unlock;
 	int lockcount;
-	int flush;
-	int dirty_flush;
+	int flushing;			/* protected by flush_mutex */
+	unsigned long write_count;	/* protected by the lock */
 } holder[LOCK_TABLE_SIZE];
+
+static ABT_mutex_memory flush_mutex_mem = ABT_MUTEX_INITIALIZER;
+static ABT_cond_memory flush_cond_mem = ABT_COND_INITIALIZER;
+
+static int
+lock_index(char *key, size_t key_size)
+{
+	HASH_T hash;
+
+	HASH(key, key_size, hash);
+	return (HASH_MODULO(hash, LOCK_TABLE_SIZE));
+}
 
 static int
 kv_lock_internal(char *key, size_t key_size, const char *diag, size_t size,
 	off_t off)
 {
-	HASH_T hash;
 	int n, r, index1, index2;
 	struct timespec ts1, ts2, ts3, ts4, ts5;
 	ABT_mutex mutex;
 
-	HASH(key, key_size, hash);
-	n = HASH_MODULO(hash, LOCK_TABLE_SIZE);
+	n = lock_index(key, key_size);
 	mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&kv_lock_mutex[n]);
 	r = ABT_mutex_trylock(mutex);
 	if (r == ABT_ERR_MUTEX_LOCKED) {
@@ -86,22 +96,27 @@ kv_lock_internal(char *key, size_t key_size, const char *diag, size_t size,
 void
 kv_lock(char *key, size_t key_size, const char *diag, size_t size, off_t off)
 {
+	kv_lock_internal(key, key_size, diag, size, off);
+}
+
+/* locks for an update, which keeps the chunk being flushed dirty */
+void
+kv_lock_write(char *key, size_t key_size, const char *diag, size_t size,
+	off_t off)
+{
 	int n;
 
 	n = kv_lock_internal(key, key_size, diag, size, off);
-	if (holder[n].flush > 0)
-		holder[n].dirty_flush = 1;
+	++holder[n].write_count;
 }
 
 static void
 kv_unlock_internal(char *key, size_t key_size)
 {
-	HASH_T hash;
 	int n;
 	ABT_mutex mutex;
 
-	HASH(key, key_size, hash);
-	n = HASH_MODULO(hash, LOCK_TABLE_SIZE);
+	n = lock_index(key, key_size);
 	mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&kv_lock_mutex[n]);
 	--holder[n].lockcount;
 	if (holder[n].lockcount == 0)
@@ -115,37 +130,58 @@ kv_unlock(char *key, size_t key_size)
 	kv_unlock_internal(key, key_size);
 }
 
-void
-kv_lock_flush_start(char *key, size_t key_size, const char *diag, size_t size,
-	off_t off)
+/*
+ * starts a flush of the key, and returns the write count to be passed to
+ * kv_lock_flush().  Flushes of keys that share the lock are serialized
+ * until kv_flush_end().  Otherwise, an older flush might write the backend
+ * after a newer flush marks the chunk clean.
+ */
+unsigned long
+kv_lock_flush_start(char *key, size_t key_size, const char *diag)
 {
-	int n;
+	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&flush_mutex_mem);
+	ABT_cond cond = ABT_COND_MEMORY_GET_HANDLE(&flush_cond_mem);
+	unsigned long count;
+	int n = lock_index(key, key_size);
 
-	n = kv_lock_internal(key, key_size, diag, size, off);
-	++holder[n].flush;
+	ABT_mutex_lock(mutex);
+	while (holder[n].flushing)
+		ABT_cond_wait(cond, mutex);
+	holder[n].flushing = 1;
+	ABT_mutex_unlock(mutex);
+
+	kv_lock_internal(key, key_size, diag, 0, 0);
+	count = holder[n].write_count;
 	kv_unlock_internal(key, key_size);
+	return (count);
 }
 
+/* locks the key, and returns 1 if it is written after the flush started */
 int
-kv_lock_flush(char *key, size_t key_size, const char *diag, size_t size,
-	off_t off)
+kv_lock_flush(char *key, size_t key_size, const char *diag,
+	unsigned long count)
 {
 	int n;
 
-	n = kv_lock_internal(key, key_size, diag, size, off);
-	return (holder[n].dirty_flush);
+	n = kv_lock_internal(key, key_size, diag, 0, 0);
+	return (holder[n].write_count != count);
 }
 
 void
 kv_unlock_flush(char *key, size_t key_size)
 {
-	HASH_T hash;
-	int n;
-
-	HASH(key, key_size, hash);
-	n = HASH_MODULO(hash, LOCK_TABLE_SIZE);
-	--holder[n].flush;
-	if (holder[n].flush == 0)
-		holder[n].dirty_flush = 0;
 	kv_unlock_internal(key, key_size);
+}
+
+void
+kv_flush_end(char *key, size_t key_size)
+{
+	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&flush_mutex_mem);
+	ABT_cond cond = ABT_COND_MEMORY_GET_HANDLE(&flush_cond_mem);
+	int n = lock_index(key, key_size);
+
+	ABT_mutex_lock(mutex);
+	holder[n].flushing = 0;
+	ABT_cond_broadcast(cond);
+	ABT_mutex_unlock(mutex);
 }

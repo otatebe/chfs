@@ -82,6 +82,28 @@ chfsctl outputs the settings of the CHFS_SERVER, CHFS_BACKEND_PATH, and CHFS_SUB
 
 For details, see [manual page of chfsctl](doc/chfsctl.1.md).
 
+### Use shared memory within a node
+
+By default, communication between a client and a server on the same node also uses the protocol specified by the -p option.  When the -a option is specified to chfsd, shared memory is used within a node (Mercury auto_sm).  Clients detect it from the server address and use it automatically.
+
+```console
+% eval `chfsctl [-h hostfile] [-p verbs] -O -a [-m /mount/point] start`
+```
+
+chfsd and clients on the same node need to be executed by the same user.  Data transfers within a node use cross-memory attach (process_vm_readv and process_vm_writev), which needs to be permitted for both chfsd and clients.  Otherwise, transfers larger than several KiB within a node fail.  Many distributions including Ubuntu set kernel.yama.ptrace_scope to 1, which does not permit it.  Set it to 0 on every node as follows.  Note that this allows a process to access the memory of other processes of the same user.
+
+```console
+# sysctl kernel.yama.ptrace_scope=0
+```
+
+To keep the setting after reboot, add a file that is read after /etc/sysctl.d/10-ptrace.conf.
+
+```console
+# echo kernel.yama.ptrace_scope=0 > /etc/sysctl.d/60-ptrace.conf
+```
+
+Containers share the kernel setting of the host, so set it on the host.
+
 ### Mount the CHFS
 
 CHFS is mounted by the -m option of the chfsctl command.  To mount it on other hosts, use the chfuse command.
@@ -127,6 +149,10 @@ When using CHFS-zpoline, CHFS is virtually mounted on /chfs, or / when specifyin
 % LD_PRELOAD=$PREFIX/lib/libzpoline.so program ...
 ```
 
+A file opened with O_APPEND, e.g., by `>>` of a shell, is appended from the end of the file at open.  Since the file position is not set at each write, data may be overwritten when several processes that open the file separately append to it at the same time, and a write after lseek or read does not append.
+
+For fork, exec and limitations, see [README of CHFS-zpoline](https://github.com/otatebe/chfs-zpoline).
+
 ## CHFS commands
 
 - [chlist(1)](doc/chlist.1.md) - list CHFS servers
@@ -143,7 +169,7 @@ When using CHFS-zpoline, CHFS is virtually mounted on /chfs, or / when specifyin
 - CHFS_SUBDIR_PATH - current working directory in CHFS
 - CHFS_CHUNK_SIZE - chunk size
 - CHFS_ASYNC_ACCESS - set 1 to enable asynchronous accesses
-- CHFS_BUF_SIZE - buffer size
+- CHFS_BUF_SIZE - buffer size, not smaller than the chunk size of a file.  Default is the chunk size of a file
 - CHFS_LOOKUP_LOCAL - set 1 to connect to a local chfsd only
 - CHFS_LOOKUP_RELAY_GROUP - group number for relayed connections to chfsd
 - CHFS_LOOKUP_RELAY_GROUP_AUTO - set 1 for setting group number automatically for relayed connections to chfsd
@@ -277,6 +303,28 @@ int chfs_readlink(const char *path, char *buf, size_t size);
 void chfs_sync();
 int chfs_stagein(const char *path);
 ```
+
+### Fork and exec
+
+The file position of a regular file is shared by the parent and the child after fork, as other file systems.  An application calling fork or exec needs to call the following APIs.  `chfs_exec_shared_fd()`, `chfs_exec_set_shared_fd()`, `chfs_fd_export()` and `chfs_fd_import()` are needed only to inherit file descriptors of CHFS by exec.  CHFS-zpoline calls them.
+
+```c
+void chfs_fork_prepare(void);
+void chfs_fork_parent(void);
+void chfs_fork_child(void);
+void chfs_fork_cancel(void);
+int chfs_init_margo();
+void chfs_exec_prepare(void);
+void chfs_exec_cancel(void);
+int chfs_exec_shared_fd(void);
+void chfs_exec_set_shared_fd(int fd);
+char *chfs_fd_export(int fd, int share);
+int chfs_fd_import(const char *s);
+```
+
+- Fork: call `chfs_fork_prepare()` just before fork, and `chfs_fork_parent()` in the parent, or `chfs_fork_cancel()` when fork fails.  The child calls `chfs_fork_child()`, and then `chfs_init_margo()`.  margo is initialized only by the thread that called `chfs_init()` in the parent.  When `chfs_init_margo()` is called by another thread, or is not called, margo is initialized at the first access to CHFS, which fails when it is by another thread.  Thus, the child of fork by a thread other than the one that called `chfs_init()` cannot access CHFS, but can call exec.  The access fails, e.g., `chfs_write()` fails by `EIO` without buffering the data or changing the file position.  `chfs_init_margo()` does nothing when margo is already initialized.  The child may defer it until it creates a thread, so that margo is not affected when the child closes all file descriptors before exec.
+- Exec: call `chfs_exec_prepare()` just before exec, and before exit without close, so that the buffers are written back.  If exec fails, call `chfs_exec_cancel()`.  Accesses to CHFS by other threads are blocked between them, and no other API should be called meanwhile.  File descriptors of CHFS are not inherited by exec, since they are not known by the kernel.  Optionally, to inherit file descriptors of regular files and directories, pass the strings returned by `chfs_fd_export()`, which should be called before `chfs_exec_prepare()` and freed, to the new program, and call `chfs_fd_import()` there after `chfs_init()`.  To share the file position with the new program, set `share`, and pass the file descriptor returned by `chfs_exec_shared_fd()` without `FD_CLOEXEC`, which is given to `chfs_exec_set_shared_fd()` before `chfs_init()`.  When `memfd_create()` is not available, the file position is not shared with the new program.  The position of getdents of a directory is not inherited.
+- `chfs_fork_prepare()` and `chfs_exec_prepare()` deadlock when they are called by a signal handler interrupting an access to CHFS of the same thread, e.g., `_exit` in a signal handler with CHFS-zpoline.
 
 ## References
 

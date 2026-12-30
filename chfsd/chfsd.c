@@ -1,7 +1,11 @@
+#include <ctype.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <syslog.h>
 #include <sys/stat.h>
@@ -110,17 +114,39 @@ leave:
 	fs_server_term();
 }
 
-static int heartbeat_stop = 0;
-static ABT_mutex_memory hb_mutex_mem = ABT_MUTEX_INITIALIZER;
-static ABT_cond_memory hb_stop_cond_mem = ABT_COND_INITIALIZER;
+static int shutdown_requested = 0;
+static ABT_mutex_memory shutdown_mutex_mem = ABT_MUTEX_INITIALIZER;
+
+static int
+is_shutdown_requested(void)
+{
+	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&shutdown_mutex_mem);
+	int requested;
+
+	ABT_mutex_lock(mutex);
+	requested = shutdown_requested;
+	ABT_mutex_unlock(mutex);
+	return (requested);
+}
+
+/* flushes dirty data left by the previous execution */
+static void *
+flush_dirty(void *arg)
+{
+	int n = fs_inode_flush_enq_dirty();
+
+	if (n > 0)
+		log_notice("flush_dirty: %d dirty entries left by the previous "
+			"execution", n);
+	return (NULL);
+}
 
 void *
 handle_sig(void *arg)
 {
 	sigset_t *a = arg;
 	int ret, sig;
-	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&hb_mutex_mem);
-	ABT_cond stop_cond = ABT_COND_MEMORY_GET_HANDLE(&hb_stop_cond_mem);
+	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&shutdown_mutex_mem);
 	static const char diag[] = "handle_sig";
 
 	ret = sigwait(a, &sig);
@@ -129,14 +155,10 @@ handle_sig(void *arg)
 	else
 		log_notice("%s: signal %d caught", diag, sig);
 
+	/* the main thread leaves the ring and finalizes margo */
 	ABT_mutex_lock(mutex);
-	heartbeat_stop = 1;
-	ABT_cond_signal(stop_cond);
+	shutdown_requested = 1;
 	ABT_mutex_unlock(mutex);
-
-	profile_dump();
-
-	leave();
 
 	return (NULL);
 }
@@ -169,13 +191,15 @@ skip_space(char *s)
 }
 
 static char *
-address_name_dup(char *address, char *name)
+address_name_dup(const char *address, char *name)
 {
 	int addrlen, namelen;
 	char *r;
 
 	if (address == NULL)
 		return (NULL);
+	/* the shared-memory address changes every time */
+	address = ring_list_net_address(address);
 	addrlen = strlen(address);
 	if (name != NULL)
 		namelen = strlen(name);
@@ -221,7 +245,7 @@ write_pid(char *file)
 void
 usage(char *prog_name)
 {
-	fprintf(stderr, "Usage: %s [-d] [-f] [-c db_dir] [-s db_size] "
+	fprintf(stderr, "Usage: %s [-a] [-d] [-f] [-c db_dir] [-s db_size] "
 		"[-b backend_dir]\n\t[-B subdir] [-F num_flush_threads] "
 		"[-U flush_interval]\n\t[-p protocol] [-h host[:port]/device] "
 		"[-n vname] [-N virtual_name]\n\t[-P pid_file] [-l log_file] "
@@ -231,31 +255,76 @@ usage(char *prog_name)
 	exit(EXIT_FAILURE);
 }
 
+#define BASE_10		10
+#define UNIT_SI		1000
+#define UNIT_BINARY	1024
+
+/*
+ * parses a size like 1073741824, 1GiB, 1G (= 1GiB), and 1GB (= 10^9).
+ * Returns 0 on success, and -1 if it is invalid or too large
+ */
+static int
+parse_size(const char *str, size_t *size)
+{
+	static const char prefix[] = "KMGTPE";
+	const char *p;
+	char *s;
+	unsigned long long n;
+	int unit = UNIT_BINARY, power = 0;
+
+	if (!isdigit((unsigned char)*str))
+		return (-1);
+	errno = 0;
+	n = strtoull(str, &s, BASE_10);
+	if (errno != 0)
+		return (-1);
+	if (*s != '\0' && (p = strchr(prefix, toupper((unsigned char)*s)))) {
+		power = p - prefix + 1;
+		++s;
+		if (strcasecmp(s, "iB") == 0)
+			s += strlen(s);
+		else if (strcasecmp(s, "B") == 0)
+			unit = UNIT_SI;
+	}
+	if (strcasecmp(s, "B") == 0)
+		++s;
+	if (*s != '\0')
+		return (-1);
+	for (; power > 0; --power)
+		if (__builtin_mul_overflow(n, unit, &n))
+			return (-1);
+	if (n > SIZE_MAX)
+		return (-1);
+	*size = n;
+	return (0);
+}
+
 int
 main(int argc, char *argv[])
 {
 	char addr_str[PATH_MAX], *host_addr;
-	size_t addr_str_size = sizeof(addr_str), db_size = 1024 * 1024 * 1024;
+	size_t addr_str_size = sizeof(addr_str), db_size = 0;
 	hg_addr_t my_address;
 	pthread_t t;
 	static sigset_t sigset;
 	margo_instance_id mid;
 	char *db_dir = "/tmp", *hostname = NULL, *log_file = NULL;
-	char *protocol = "sockets", info_string[PATH_MAX];
+	char *protocol = "tcp", info_string[PATH_MAX];
 	char *server_info_file = NULL, *vname = NULL, *virtual_name = NULL;
 	char *addr_name = NULL, *backend_dir = NULL, *subdir = NULL;
 	int opt, foreground = 0, rpc_timeout_msec = 30000, nthreads = 4;
 	int heartbeat_interval = 60, log_priority = -1, niothreads = 2;
-	int nflushthreads = 1;
+	int nflushthreads = 1, auto_sm = 0;
 	char *prog_name, *pid_file = NULL;
-	ABT_mutex mutex = ABT_MUTEX_MEMORY_GET_HANDLE(&hb_mutex_mem);
-	ABT_cond stop_cond = ABT_COND_MEMORY_GET_HANDLE(&hb_stop_cond_mem);
 
 	prog_name = basename(argv[0]);
 
 	while ((opt = getopt(argc, argv,
-			"b:B:c:dfF:h:H:I:l:L:n:N:p:P:s:S:t:T:U:Z")) != -1) {
+			"ab:B:c:dfF:h:H:I:l:L:n:N:p:P:s:S:t:T:U:Z")) != -1) {
 		switch (opt) {
+		case 'a':
+			auto_sm = 1;
+			break;
 		case 'b':
 			backend_dir = optarg;
 			break;
@@ -306,7 +375,11 @@ main(int argc, char *argv[])
 			pid_file = optarg;
 			break;
 		case 's':
-			db_size = atol(optarg);
+			if (parse_size(skip_space(optarg), &db_size) == -1) {
+				fprintf(stderr, "%s: invalid size: %s\n",
+					prog_name, optarg);
+				exit(EXIT_FAILURE);
+			}
 			break;
 		case 'S':
 			server_info_file = skip_space(optarg);
@@ -376,7 +449,17 @@ main(int argc, char *argv[])
 		}
 	}
 	log_info("information string %s", info_string);
-	mid = margo_init(info_string, MARGO_SERVER_MODE, 1, nthreads);
+	if (auto_sm) {
+		char json[128];
+		struct margo_init_info info = { 0 };
+
+		snprintf(json, sizeof json, "{\"use_progress_thread\":true,"
+			"\"rpc_thread_count\":%d,"
+			"\"mercury\":{\"auto_sm\":true}}", nthreads);
+		info.json_config = json;
+		mid = margo_init_ext(info_string, MARGO_SERVER_MODE, &info);
+	} else
+		mid = margo_init(info_string, MARGO_SERVER_MODE, 1, nthreads);
 	if (mid == MARGO_INSTANCE_NULL)
 		log_fatal("margo_init failed, abort");
 
@@ -405,6 +488,10 @@ main(int argc, char *argv[])
 	}
 
 	fs_server_init(mid, db_dir, db_size, rpc_timeout_msec, niothreads);
+	if (nflushthreads > 0) {
+		pthread_create(&t, NULL, flush_dirty, NULL);
+		pthread_detach(t);
+	}
 
 	ring_set_heartbeat_timeout(heartbeat_interval * 10);
 	log_debug("heartbeat interval: %d (timeout %d)",
@@ -415,25 +502,27 @@ main(int argc, char *argv[])
 		ring_wait_coordinator_rpc();
 	}
 	while (heartbeat_interval > 0) {
-		struct timespec ts;
-		int ret = ABT_SUCCESS, stop;
+		int i;
 
 		if (ring_list_is_coordinator(addr_str)) {
 			log_debug("coordinator");
 			ring_heartbeat();
 		} else if (ring_heartbeat_is_timeout())
 			ring_start_election();
-		clock_gettime(CLOCK_REALTIME, &ts);
-		ts.tv_sec += heartbeat_interval;
-		ABT_mutex_lock(mutex);
-		while (!heartbeat_stop && ret != ABT_ERR_COND_TIMEDOUT)
-			ret = ABT_cond_timedwait(stop_cond, mutex, &ts);
-		stop = heartbeat_stop;
-		ABT_mutex_unlock(mutex);
-		if (stop)
+		/* ABT_cond_timedwait() busy-waits, which consumes a CPU core */
+		for (i = 0; i < heartbeat_interval; ++i) {
+			if (is_shutdown_requested())
+				break;
+			margo_thread_sleep(mid, 1000);
+		}
+		if (is_shutdown_requested())
 			break;
 	}
-	margo_wait_for_finalize(mid);
+	while (!is_shutdown_requested())
+		margo_thread_sleep(mid, 1000);
+
+	profile_dump();
+	leave();
 
 	return (0);
 }

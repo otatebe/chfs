@@ -299,6 +299,44 @@ test_buffered_write(char *f, int chunk_size)
 	puts("done");
 }
 
+/* lseek(SEEK_END) when the file position is beyond the end of the file */
+static void
+test_seek_end(char *f, int chunk_size)
+{
+	int fd;
+	char buf[16];
+
+	printf("test_seek_end: %s chunk %d: ", f, chunk_size);
+	fflush(stdout);
+	fd = chfs_create_chunk_size(f, O_RDWR, 0644, chunk_size);
+	assert(fd != -1);
+	assert(chfs_write(fd, "0123456789", 10) == 10);
+
+	assert(chfs_seek(fd, 100, SEEK_SET) == 100);
+	assert(chfs_seek(fd, 0, SEEK_END) == 10);
+	assert(chfs_seek(fd, -5, SEEK_END) == 5);
+	assert(chfs_read(fd, buf, sizeof buf) == 5);
+	assert(memcmp(buf, "56789", 5) == 0);
+
+	/* a buffered write extends the file */
+	assert(chfs_seek(fd, 0, SEEK_END) == 10);
+	assert(chfs_write(fd, "ab", 2) == 2);
+	assert(chfs_seek(fd, 0, SEEK_SET) == 0);
+	assert(chfs_seek(fd, 0, SEEK_END) == 12);
+
+	/* truncated below the file position */
+	assert(chfs_seek(fd, 4, SEEK_SET) == 4);
+	_(chfs_ftruncate(fd, 2));
+	assert(chfs_seek(fd, 0, SEEK_END) == 2);
+
+	/* the result is negative */
+	assert(chfs_seek(fd, -3, SEEK_END) == -1 && errno == EINVAL);
+	_(chfs_close(fd));
+
+	test_unlink(f);
+	puts("done");
+}
+
 #define MANY_FDS	250	/* the initial fd table size is 100 */
 
 /* open many files to expand the fd table */
@@ -395,6 +433,212 @@ test_getdents(char *d)
 	puts("done");
 }
 
+static void
+check_file(const char *f, const char *content)
+{
+	char buf[32];
+	int fd, len = strlen(content);
+
+	fd = chfs_open(f, O_RDONLY);
+	assert(fd >= 0);
+	assert(chfs_pread(fd, buf, sizeof buf, 0) == len);
+	assert(memcmp(buf, content, len) == 0);
+	_(chfs_close(fd));
+}
+
+/* O_CREAT, O_EXCL and O_TRUNC of chfs_create() */
+static void
+test_create_flags(void)
+{
+	static const char data[] = "0123456789";
+	char f[64];
+	int fd;
+
+	printf("test_create_flags: ");
+	fflush(stdout);
+	/* a file flushed by a previous run may be in the backend */
+	snprintf(f, sizeof f, "test-create-%d", (int)getpid());
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	assert(fd >= 0);
+	assert(chfs_pwrite(fd, data, strlen(data), 0) == strlen(data));
+	_(chfs_close(fd));
+
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	assert(fd == -1 && errno == EEXIST);
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644);
+	assert(fd == -1 && errno == EEXIST);
+	check_file(f, data);
+	fd = chfs_create(f, O_WRONLY | O_CREAT, 0644);
+	assert(fd >= 0);
+	_(chfs_close(fd));
+	check_file(f, data);
+
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	assert(fd >= 0);
+	assert(chfs_pwrite(fd, "x", 1, 0) == 1);
+	_(chfs_close(fd));
+	check_file(f, "x");
+	/* without O_CREAT, it is truncated for compatibility */
+	fd = chfs_create(f, O_WRONLY, 0644);
+	assert(fd >= 0);
+	_(chfs_close(fd));
+	check_file(f, "");
+	_(chfs_unlink(f));
+
+	_(chfs_mkdir(f, 0755));
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	assert(fd == -1 && errno == EEXIST);
+	fd = chfs_create(f, O_WRONLY | O_CREAT, 0644);
+	assert(fd == -1 && errno == EISDIR);
+	_(chfs_rmdir(f));
+	puts("done");
+}
+
+/* all members are set, and st_dev and st_ino are the same at each stat */
+static void
+test_stat(void)
+{
+	struct stat st1, st2;
+	char f[64];
+	int fd;
+
+	printf("test_stat: ");
+	fflush(stdout);
+	snprintf(f, sizeof f, "test-stat-%d", (int)getpid());
+	fd = chfs_create(f, O_WRONLY | O_CREAT, 0644);
+	assert(fd >= 0);
+	memset(&st1, 0x55, sizeof st1);
+	memset(&st2, 0xaa, sizeof st2);
+	_(chfs_stat(f, &st1));
+	_(chfs_fstat(fd, &st2));
+	assert(st1.st_dev == st2.st_dev);
+	assert(st1.st_ino == st2.st_ino);
+	assert(st1.st_rdev == st2.st_rdev);
+	assert(st1.st_atime == st2.st_atime);
+	_(chfs_close(fd));
+	_(chfs_unlink(f));
+	_(chfs_stat("/", &st2));
+	assert(st1.st_dev == st2.st_dev);
+	puts("done");
+}
+
+#define APPEND_CHUNK	64
+#define APPEND_NUM	10
+#define APPEND_SIZE	(APPEND_CHUNK * APPEND_NUM)
+
+/* the size before the append is around the boundary of chunks */
+static void
+test_append(void)
+{
+	char buf[APPEND_SIZE + 2], rbuf[sizeof buf + 1], f[64];
+	int fd, i, len;
+
+	printf("test_append: ");
+	fflush(stdout);
+	for (i = 0; i < sizeof buf; ++i)
+		buf[i] = 'a' + i % 26;
+	/* a file flushed by a previous run may be in the backend */
+	snprintf(f, sizeof f, "test-append-%d", (int)getpid());
+
+	/* create, and append by one or two bytes at each open */
+	for (len = 0; len < sizeof buf; len += i) {
+		i = len % 3 == 0 && len + 2 <= sizeof buf ? 2 : 1;
+		if (len % 2 == 0)
+			fd = chfs_create_chunk_size(f,
+				O_WRONLY | O_CREAT | O_APPEND, 0644,
+				APPEND_CHUNK);
+		else
+			fd = chfs_open(f, O_WRONLY | O_APPEND);
+		assert(fd >= 0);
+		assert(chfs_seek(fd, 0, SEEK_CUR) == len);
+		assert(chfs_write(fd, buf + len, 1) == 1);
+		/* the position is advanced by the previous write */
+		if (i == 2)
+			assert(chfs_write(fd, buf + len + 1, 1) == 1);
+		_(chfs_close(fd));
+	}
+	fd = chfs_open(f, O_RDONLY);
+	assert(fd >= 0);
+	assert(chfs_seek(fd, 0, SEEK_CUR) == 0);
+	assert(chfs_pread(fd, rbuf, sizeof rbuf, 0) == sizeof buf);
+	assert(memcmp(buf, rbuf, sizeof buf) == 0);
+	_(chfs_close(fd));
+
+	fd = chfs_create(f, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+	assert(fd >= 0);
+	assert(chfs_seek(fd, 0, SEEK_CUR) == 0);
+	_(chfs_close(fd));
+	_(chfs_unlink(f));
+
+	_(chfs_mkdir(f, 0755));
+	fd = chfs_open(f, O_RDONLY | O_DIRECTORY | O_APPEND);
+	assert(fd >= 0);
+	_(chfs_close(fd));
+	_(chfs_rmdir(f));
+	puts("done");
+}
+
+#define COLON_FILE	"test-colon"
+#define COLON_CHUNK	64
+#define COLON_NUM	40
+
+static int
+colon_filler(void *buf, const char *name, const struct stat *st, off_t off)
+{
+	static const char prefix[] = COLON_FILE ":";
+	int i;
+
+	if (strncmp(name, prefix, sizeof(prefix) - 1) == 0) {
+		i = atoi(name + sizeof(prefix) - 1);
+		assert(i > 0 && i < COLON_NUM);
+		((char *)buf)[i] = 1;
+	}
+	return (0);
+}
+
+/* chunk i of COLON_FILE and a file COLON_FILE:i should be different */
+static void
+test_colon(void)
+{
+	char buf[COLON_CHUNK * COLON_NUM], rbuf[sizeof buf];
+	char found[COLON_NUM] = { 0 }, name[64];
+	struct stat st;
+	int fd, i;
+
+	printf("test_colon: ");
+	fflush(stdout);
+	for (i = 0; i < sizeof buf; ++i)
+		buf[i] = 'a' + i % 26;
+	fd = chfs_create_chunk_size(COLON_FILE, O_RDWR, 0644, COLON_CHUNK);
+	assert(fd >= 0);
+	assert(chfs_pwrite(fd, buf, sizeof buf, 0) == sizeof buf);
+	_(chfs_close(fd));
+	for (i = 1; i < COLON_NUM; ++i) {
+		snprintf(name, sizeof name, "%s:%d", COLON_FILE, i);
+		fd = chfs_create(name, O_WRONLY, 0644);
+		assert(fd >= 0);
+		assert(chfs_pwrite(fd, "XY", 2, 0) == 2);
+		_(chfs_close(fd));
+	}
+	fd = chfs_open(COLON_FILE, O_RDONLY);
+	assert(fd >= 0);
+	assert(chfs_pread(fd, rbuf, sizeof rbuf, 0) == sizeof rbuf);
+	_(chfs_close(fd));
+	assert(memcmp(buf, rbuf, sizeof buf) == 0);
+	_(chfs_readdir(".", found, colon_filler));
+	for (i = 1; i < COLON_NUM; ++i)
+		assert(found[i]);
+
+	_(chfs_unlink(COLON_FILE));
+	for (i = 1; i < COLON_NUM; ++i) {
+		snprintf(name, sizeof name, "%s:%d", COLON_FILE, i);
+		_(chfs_stat(name, &st));
+		assert(st.st_size == 2);
+		_(chfs_unlink(name));
+	}
+	puts("done");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -433,8 +677,16 @@ main(int argc, char *argv[])
 	test_readdir("a");
 	test_bad_fd("a");
 	test_buffered_write("a", 64);
+	test_seek_end("a", 64);
+	chfs_set_async_access(1);
+	test_seek_end("a", 64);
+	chfs_set_async_access(0);
 	test_getdents("a");
 	test_many_fds("a");
+	test_colon();
+	test_create_flags();
+	test_stat();
+	test_append();
 
 	_(chfs_term());
 }
