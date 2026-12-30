@@ -54,6 +54,21 @@ printf 0123456789 > $BACKEND/test-excl
 if printf X | $CFS dd of=$APATH/test-excl conv=excl 2> /dev/null; then false; fi
 [ "$($CFS cat $APATH/test-excl)" = 0123456789 ]
 
+# symlinks, only in the backend, and created in CHFS.  They are followed by the
+# kernel, so it is only for chfuse
+if [ X$MDIR != X ]; then
+	ln -s test-creat $BACKEND/test-link
+	[ "$(readlink $APATH/test-link)" = test-creat ]
+	[ "$(cat $APATH/test-link)" = 012X456789 ]
+	ln -s test-creat $APATH/test-link2
+	[ "$(readlink $APATH/test-link2)" = test-creat ]
+	[ "$(cat $APATH/test-link2)" = 012X456789 ]
+	echo append >> $APATH/test-link2
+	[ "$(cat $APATH/test-creat)" = 012X456789append ]
+	ln -s test-none $APATH/test-link3
+	[ "$(readlink $APATH/test-link3)" = test-none ]
+fi
+
 # rewrite an existing file with shorter data
 $CFS sh -c "echo 0123456789 > $APATH/test-trunc; echo ab > $APATH/test-trunc"
 [ "$($CFS cat $APATH/test-trunc)" = ab ]
