@@ -96,6 +96,9 @@ backend_read_back_local(char *path, size_t psize, size_t chunk_size)
 		backend_cache_local(path, psize, buf, s, &st, chunk_size);
 		free(buf);
 	}
+	/* the rest is lost if the chunk is created by the write */
+	if (buf != NULL && fs_inode_stat(path, psize, 1, &st) != KV_SUCCESS)
+		return (KV_ERR_NO_SPACE);
 	if (!fs_inode_is_evicted(path, psize))
 		return (KV_SUCCESS);
 	return (buf == NULL ? KV_ERR_IO : KV_ERR_NO_SPACE);

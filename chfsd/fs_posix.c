@@ -483,9 +483,11 @@ fs_open(const char *path, int flags, mode_t mode, size_t *chunk_size,
 		return (-errno);
 	if (flags & O_CREAT) {
 		r = set_metadata(path, *chunk_size, *cache_flags | mode_flags);
-		if (r < 0)
+		if (r < 0) {
 			close(fd);
-		else if (set_metadata_p)
+			/* do not leave a chunk without the metadata */
+			unlink(path);
+		} else if (set_metadata_p)
 			*set_metadata_p = 1;
 	}
 	return (r < 0 ? r : fd);
@@ -735,6 +737,9 @@ fs_inode_write(char *key, size_t key_size, const void *buf, size_t *size,
 			fs_inode_flush_enq(key, key_size);
 		close(fd);
 	}
+	/* an empty chunk hides the data in the backend */
+	if (r == -ENOSPC && does_create && (flags & CHFS_FS_CACHE))
+		unlink(p);
 	/* an evicted chunk is read back */
 	if (r >= 0 && !does_create && (flags & CHFS_FS_CACHE) &&
 		get_metadata(p, &chunk_size, &flags) >= 0 &&
@@ -1201,12 +1206,17 @@ fs_inode_evict(char *key, size_t key_size, size_t chunk_size)
 {
 	char *p = key_to_path(key, key_size);
 	size_t size;
+	struct stat sb;
 	int16_t flags;
 
 	if (p == NULL)
 		return;
-	if (get_metadata(p, &size, &flags) >= 0 && !(flags & CHFS_FS_DIRTY))
-		evict(key, key_size, p, chunk_size, flags);
+	if (get_metadata(p, &size, &flags) >= 0 && !(flags & CHFS_FS_DIRTY)) {
+		if (lstat(p, &sb) == 0 && sb.st_size == msize)
+			set_metadata(p, size, flags | CHFS_FS_EVICTED);
+		else
+			evict(key, key_size, p, size, flags);
+	}
 	free(p);
 }
 

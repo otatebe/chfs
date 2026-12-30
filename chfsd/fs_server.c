@@ -321,12 +321,134 @@ write_evicted(char *key, size_t key_size, const void *buf, size_t *size,
 	return (r);
 }
 
+/* writes zero between the size of an evicted chunk and offset */
+static int
+fill_evicted(char *key, size_t key_size, off_t offset, struct fs_stat *sb)
+{
+	size_t size = offset - sb->size;
+	void *buf;
+	int r;
+
+	buf = calloc(size, 1);
+	if (buf == NULL)
+		return (KV_ERR_NO_MEMORY);
+	r = write_evicted(key, key_size, buf, &size, sb->size, sb);
+	free(buf);
+	return (r);
+}
+
+/*
+ * evicts a clean chunk, or a chunk without data.  When the chunk was not
+ * cached before the write, the rest of the chunk is in the backend.  Returns
+ * KV_ERR_NO_SPACE if it is not evicted.  The key should be locked
+ */
+static int
+evict_chunk(char *key, size_t key_size, int is_new, struct fs_stat *sb)
+{
+	struct fs_stat bsb;
+	int r;
+
+	fs_inode_evict(key, key_size, sb->chunk_size);
+	r = fs_inode_stat(key, key_size, 1, sb);
+	if (r != KV_SUCCESS)
+		return (r);
+	if (!(FLAGS_FROM_MODE(sb->mode) & CHFS_FS_EVICTED))
+		return (KV_ERR_NO_SPACE);
+	if (is_new && backend_stat(key, key_size, sb->chunk_size, 0, &bsb) ==
+		KV_SUCCESS) {
+		if (bsb.size > sb->chunk_size)
+			bsb.size = sb->chunk_size;
+		if (bsb.size > sb->size) {
+			r = fs_inode_extend_evicted(key, key_size, bsb.size);
+			sb->size = bsb.size;
+		}
+	}
+	return (r);
+}
+
+/* creates a clean chunk without data to keep the metadata */
+static int
+create_empty_chunk(char *key, size_t key_size, uint32_t emode,
+	size_t chunk_size, struct fs_stat *sb)
+{
+	size_t size = 0;
+	int r;
+
+	r = fs_inode_write(key, key_size, "", &size, 0, emode | CHFS_O_CACHE,
+		chunk_size);
+	if (r == KV_SUCCESS)
+		r = fs_inode_stat(key, key_size, 1, sb);
+	return (r);
+}
+
+/* a concurrent write may make the chunk dirty again after the flush */
+#define NO_SPACE_RETRY_MAX	10
+
+/*
+ * there is no space for the chunk.  The data written before is flushed and
+ * evicted, and then the data is written to the backend.  The metadata such as
+ * the size is kept in the chunk.  The key should not be locked, since the
+ * flush waits for another flush that may wait for the lock.  When it returns
+ * KV_ERR_NO_SPACE, the client writes the backend
+ */
+static int
+write_no_space(char *key, size_t key_size, const void *buf, size_t *size,
+	off_t offset, uint32_t emode, size_t chunk_size, int is_new)
+{
+	struct fs_stat sb;
+	char *dst = path_backend(key);
+	int r, i, created = 0;
+	static const char diag[] = "write_no_space";
+
+	if (dst == NULL)
+		return (KV_ERR_NO_SPACE);
+	free(dst);
+
+	for (i = 0; i < NO_SPACE_RETRY_MAX; ++i) {
+		kv_lock_write(key, key_size, diag, *size, offset);
+		r = fs_inode_stat(key, key_size, 1, &sb);
+		if (r != KV_SUCCESS ||
+			!(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_DIRTY))
+			break;
+		kv_unlock(key, key_size);
+		r = fs_write_back(key, key_size);
+		if (r != KV_SUCCESS)
+			return (r);
+	}
+	if (i == NO_SPACE_RETRY_MAX)
+		return (KV_ERR_NO_SPACE);
+
+	if (r == KV_ERR_NO_ENTRY) {
+		r = create_empty_chunk(key, key_size, emode, chunk_size, &sb);
+		created = is_new = 1;
+	}
+	if (r == KV_SUCCESS)
+		r = evict_chunk(key, key_size, is_new, &sb);
+	if (r != KV_SUCCESS)
+		r = KV_ERR_NO_SPACE;
+	else if (offset > sb.size) {
+		r = fill_evicted(key, key_size, offset, &sb);
+		sb.size = offset;
+	}
+	if (r == KV_SUCCESS)
+		r = write_evicted(key, key_size, buf, size, offset, &sb);
+	/* the client creates the file in the backend */
+	if (r == KV_ERR_NO_ENTRY)
+		r = KV_ERR_NO_SPACE;
+	/* the chunk without data hides the data written by the client */
+	if (r != KV_SUCCESS && created)
+		fs_inode_remove(key, key_size);
+	kv_unlock(key, key_size);
+	return (r);
+}
+
 static int
 fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 	off_t offset, uint32_t emode, size_t chunk_size)
 {
 	struct fs_stat sb;
-	int r = KV_SUCCESS, over;
+	size_t req = *size;
+	int r = KV_SUCCESS, over, is_new = 0;
 	static const char diag[] = "fs_write";
 
 	if (path_backend_root())
@@ -345,6 +467,7 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 			kv_unlock(key, key_size);
 			return (r);
 		}
+		is_new = r != KV_SUCCESS;
 		if (r != KV_SUCCESS ||
 			(FLAGS_FROM_MODE(sb.mode) & CHFS_FS_EVICTED))
 			r = backend_read_back_local(key, key_size, chunk_size);
@@ -358,6 +481,14 @@ fs_write(char *key, size_t key_size, const void *buf, size_t *size,
 		fs_inode_stat(key, key_size, 1, &sb) == KV_SUCCESS &&
 		is_writable_evicted(&sb, offset))
 		r = write_evicted(key, key_size, buf, size, offset, &sb);
+	if (path_backend_root() && !(emode & CHFS_O_CACHE) &&
+		(r == KV_ERR_NO_SPACE || (r == KV_SUCCESS && *size < req &&
+		offset + *size < chunk_size))) {
+		kv_unlock(key, key_size);
+		*size = req;
+		return (write_no_space(key, key_size, buf, size, offset,
+			emode, chunk_size, is_new));
+	}
 	over = r == KV_SUCCESS && path_backend_root() &&
 		fs_inode_is_over_limit(0);
 	/* chstagein.  The data is clean, and is not flushed */
