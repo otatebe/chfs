@@ -14,6 +14,9 @@ leak:__margo_handle_cache_init
 # copied for the event queue
 leak:xnet_ep_disable
 
+# libfabric (2.5.1) rarely does not free a connection being accepted at exit
+leak:xnet_accept_sock
+
 # Open MPI, when chstagein and chfind are built with MPI
 leak:libmpi.so
 leak:libopen-pal.so
