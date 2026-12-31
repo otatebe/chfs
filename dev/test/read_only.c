@@ -21,6 +21,9 @@
  *
  * A file in the backend without the read permission is partially written.  The
  * rest of the data is not changed.
+ *
+ * A symlink in the backend is still a symlink after readlink, both with a
+ * small buffer and with a large buffer that is transferred by RDMA.
  */
 
 #define CHUNK		65536
@@ -178,6 +181,32 @@ test_unreadable(void)
 }
 
 static void
+test_symlink(void)
+{
+	static const char target[] = "test-read-only-target";
+	const size_t len[] = { sizeof target, CHUNK };
+	char bpath[4096], tpath[4096];
+	struct stat sb;
+	int fd, i;
+
+	snprintf(tpath, sizeof tpath, "%s/%s", backend_dir, target);
+	fd = open(tpath, O_WRONLY | O_CREAT, 0644);
+	CHECK(fd >= 0);
+	CHECK(write(fd, data, SIZE) == SIZE);
+	close(fd);
+	for (i = 0; i < sizeof len / sizeof len[0]; ++i) {
+		snprintf(path, sizeof path, "/test-read-only-link%d", i);
+		snprintf(bpath, sizeof bpath, "%s%s", backend_dir, path);
+		CHECK(symlink(target, bpath) == 0);
+		CHECK(chfs_readlink(path, rbuf, len[i]) == strlen(target));
+		CHECK(memcmp(rbuf, target, strlen(target)) == 0);
+		CHECK(chfs_lstat(path, &sb) == 0 && S_ISLNK(sb.st_mode));
+		unlink(bpath);
+	}
+	unlink(tpath);
+}
+
+static void
 test_stage_in(void)
 {
 	const mode_t mode = 0444;
@@ -221,8 +250,10 @@ main(int argc, char *argv[])
 	else {
 		for (i = 0; i < NUM_MODES; ++i)
 			test_mode(modes[i]);
-		if (backend_dir != NULL)
+		if (backend_dir != NULL) {
 			test_unreadable();
+			test_symlink();
+		}
 	}
 	chfs_term();
 	printf("read_only: %d errors\n", nerr);
