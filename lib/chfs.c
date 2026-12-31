@@ -2307,9 +2307,7 @@ chfs_pwrite_internal_async(int fd, const char *buf, size_t size, off_t offset)
 				chfs_set_errno(ret, err, diag);
 				save_errno = errno;
 			}
-			if (contiguous &&
-				(err == KV_SUCCESS ||
-				err == KV_ERR_PARTIAL_WRITE))
+			if (contiguous && err == KV_SUCCESS)
 				ss += s;
 		} else if (contiguous) {
 			ss += req[i].s;
