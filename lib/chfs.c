@@ -2328,11 +2328,22 @@ chfs_pwrite_internal_async(int fd, const char *buf, size_t size, off_t offset)
 ssize_t
 chfs_pwrite_internal(int fd, const void *buf, size_t size, off_t offset)
 {
+	ssize_t s, ss = 0;
+
 	log_info("chfs_pwrite%s: fd=%d size=%ld off=%ld",
 			chfs_async_access ? "_async" : "", fd, size, offset);
-	if (chfs_async_access)
-		return (chfs_pwrite_internal_async(fd, buf, size, offset));
-	return (chfs_pwrite_internal_sync(fd, buf, size, offset));
+	if (!chfs_async_access)
+		return (chfs_pwrite_internal_sync(fd, buf, size, offset));
+
+	/* the rest is written after a short write to report the error */
+	do {
+		s = chfs_pwrite_internal_async(fd, buf + ss, size - ss,
+			offset + ss);
+		if (s < 0)
+			return (-1);
+		ss += s;
+	} while (s > 0 && ss < size);
+	return (ss);
 }
 
 ssize_t

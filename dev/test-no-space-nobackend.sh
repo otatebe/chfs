@@ -15,7 +15,7 @@ CHFSD=$(dirname $(command -v chfsctl))/../sbin/chfsd
 if ldd $CHFSD | grep -q pmemkv; then
 	PMEMKV=1 SIZE=64 OPT="-s $((16 << 20))"
 else
-	PMEMKV=0 SIZE=4 OPT=
+	PMEMKV=0 SIZE="4 short" OPT=
 fi
 
 hostname > $HOSTS
@@ -23,7 +23,10 @@ mkdir -p $SCR
 [ $PMEMKV = 1 ] ||
 	sudo mount -t tmpfs -o size=1m,uid=$(id -u),gid=$(id -g) tmpfs $SCR
 eval $(chfsctl -h $HOSTS -c $SCR $OPT -L log start)
-env -u CHFS_BACKEND_PATH test/no_space_nobackend $SIZE || st=1
+for async in 0 1; do
+	env -u CHFS_BACKEND_PATH CHFS_ASYNC_ACCESS=$async \
+		test/no_space_nobackend $SIZE || st=1
+done
 chfsctl -h $HOSTS -c $SCR stop > /dev/null 2>&1 || :
 # chfsd may still be running after chfsctl stop
 if [ $PMEMKV = 0 ]; then
