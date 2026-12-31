@@ -739,6 +739,34 @@ destroy:
 }
 DEFINE_MARGO_RPC_HANDLER(inode_write_rdma)
 
+static int
+fs_read(char *key, size_t key_size, void *buf, size_t *size, off_t offset,
+	size_t chunk_size)
+{
+	size_t req = *size, s;
+	char *bdata;
+	int r;
+	static const char diag[] = "fs_read";
+
+	if (path_backend_root() == NULL)
+		return (fs_inode_read(key, key_size, buf, size, offset));
+
+	kv_lock(key, key_size, diag, req, offset);
+	r = fs_inode_read(key, key_size, buf, size, offset);
+	if (r == KV_ERR_NO_ENTRY) {
+		r = backend_read_missing_local(key, key_size, chunk_size,
+			&bdata, &s);
+		if (r == KV_SUCCESS) {
+			s = s > offset ? s - offset : 0;
+			*size = req < s ? req : s;
+			memcpy(buf, bdata + offset, *size);
+			free(bdata);
+		}
+	}
+	kv_unlock(key, key_size);
+	return (r);
+}
+
 static void
 inode_read(hg_handle_t h)
 {
@@ -782,34 +810,9 @@ inode_read(hg_handle_t h)
 				HG_Error_to_string(ret));
 			out.err = KV_ERR_SERVER_DOWN;
 		}
-	} else {
-		if (path_backend_root())
-			kv_lock(in.key.v, in.key.s, diag, out.value.s,
-				in.offset);
-		out.err = fs_inode_read(in.key.v, in.key.s, out.value.v,
-			&out.value.s, in.offset);
-		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY &&
-			in.chunk_size != CHUNK_SIZE_READLINK) {
-			size_t cs;
-			char *bdata = backend_read_cache_local(
-				in.key.v, in.key.s, in.chunk_size, NULL, &cs);
-
-			if (bdata != NULL) {
-				if (cs > in.offset) {
-					if (in.offset + in.size > cs)
-						out.value.s = cs - in.offset;
-					memcpy(out.value.v, bdata + in.offset,
-						out.value.s);
-				} else
-					out.value.s = 0;
-				free(bdata);
-				out.err = KV_SUCCESS;
-			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
-				out.err = KV_ERR_IO;
-		}
-		if (path_backend_root())
-			kv_unlock(in.key.v, in.key.s);
-	}
+	} else
+		out.err = fs_read(in.key.v, in.key.s, out.value.v,
+			&out.value.s, in.offset, in.chunk_size);
 	free(target);
 	if (out.err != KV_SUCCESS && out.err != KV_ERR_NO_ENTRY)
 		log_error("%s: %s:%d: %s", diag, (char *)in.key.v, index,
@@ -889,31 +892,8 @@ inode_read_rdma(hg_handle_t h)
 			out.err = KV_ERR_NO_MEMORY;
 			goto free_target;
 		}
-		if (path_backend_root())
-			kv_lock(in.key.v, in.key.s, diag, out.value_size,
-				in.offset);
-		out.err = fs_inode_read(in.key.v, in.key.s, buf,
-			&out.value_size, in.offset);
-		if (path_backend_root() && out.err == KV_ERR_NO_ENTRY) {
-			size_t cs;
-			char *bdata = backend_read_cache_local(
-				in.key.v, in.key.s, in.chunk_size, NULL, &cs);
-
-			if (bdata != NULL) {
-				if (cs > in.offset) {
-					if (in.offset + in.value_size > cs)
-						out.value_size = cs - in.offset;
-					memcpy(buf, bdata + in.offset,
-						out.value_size);
-				} else
-					out.value_size = 0;
-				free(bdata);
-				out.err = KV_SUCCESS;
-			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
-				out.err = KV_ERR_IO;
-		}
-		if (path_backend_root())
-			kv_unlock(in.key.v, in.key.s);
+		out.err = fs_read(in.key.v, in.key.s, buf, &out.value_size,
+			in.offset, in.chunk_size);
 		if (out.err == KV_SUCCESS && out.value_size > 0) {
 			ret = margo_bulk_create(mid, 1, &buf, &out.value_size,
 				HG_BULK_READ_ONLY, &bulk);

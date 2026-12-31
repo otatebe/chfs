@@ -119,6 +119,8 @@ inode_read_rdma(hg_handle_t h)
 	margo_instance_id mid = margo_hg_handle_get_instance(h);
 	hg_addr_t client_addr;
 	struct read_rdma_cb_arg a;
+	size_t s;
+	char *bdata;
 	int index;
 	static const char diag[] = "inode_read_rdma RPC";
 
@@ -162,18 +164,15 @@ inode_read_rdma(hg_handle_t h)
 		if (out.err == KV_SUCCESS)
 			out.err = a.err;
 		if (out.err == KV_ERR_NO_ENTRY) {
-			size_t cs;
-			char *bdata = backend_read_cache_local(
-				in.key.v, in.key.s, in.chunk_size, NULL, &cs);
-
-			if (bdata != NULL) {
+			out.err = backend_read_missing_local(in.key.v,
+				in.key.s, in.chunk_size, &bdata, &s);
+			if (out.err == KV_SUCCESS) {
 				a.err = KV_SUCCESS;
 				push_rdma(&a, bdata + in.offset,
-					cs > in.offset ? cs - in.offset : 0);
+					s > in.offset ? s - in.offset : 0);
 				free(bdata);
 				out.err = a.err;
-			} else if (fs_inode_is_evicted(in.key.v, in.key.s))
-				out.err = KV_ERR_IO;
+			}
 		}
 		kv_unlock(in.key.v, in.key.s);
 		if (out.err == KV_SUCCESS)

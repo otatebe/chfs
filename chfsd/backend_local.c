@@ -61,24 +61,35 @@ backend_read_local(char *path, size_t psize, size_t chunk_size,
 	return (buf);
 }
 
-char *
+static char *
 backend_read_cache_local(char *path, size_t psize, size_t chunk_size,
-	struct fs_stat *stp, size_t *size)
+	size_t *size)
 {
-	size_t s;
 	struct fs_stat st;
-	char *buf = backend_read_local(path, psize, chunk_size, &st, &s);
+	char *buf = backend_read_local(path, psize, chunk_size, &st, size);
 
-	if (buf != NULL) {
-		if (!fs_inode_is_over_limit(s))
-			backend_cache_local(path, psize, buf, s, &st,
-				chunk_size);
-		if (size)
-			*size = s;
-		if (stp)
-			*stp = st;
-	}
+	if (buf != NULL && !fs_inode_is_over_limit(*size))
+		backend_cache_local(path, psize, buf, *size, &st, chunk_size);
 	return (buf);
+}
+
+/*
+ * reads a chunk that is not in the cache.  It should be freed.
+ * Returns KV_ERR_NO_ENTRY if the backend does not have it, and KV_ERR_IO if
+ * the data of an evicted chunk cannot be read
+ */
+int
+backend_read_missing_local(char *path, size_t psize, size_t chunk_size,
+	char **bufp, size_t *size)
+{
+	/* the client reads a symlink in the backend by itself */
+	if (chunk_size == CHUNK_SIZE_READLINK)
+		return (KV_ERR_NO_ENTRY);
+	*bufp = backend_read_cache_local(path, psize, chunk_size, size);
+	if (*bufp != NULL)
+		return (KV_SUCCESS);
+	return (fs_inode_is_evicted(path, psize) ? KV_ERR_IO :
+		KV_ERR_NO_ENTRY);
 }
 
 /*
