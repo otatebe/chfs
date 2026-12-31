@@ -1,3 +1,48 @@
+# Release note for CHFS/Cache 3.3.0 (2026/12/31)
+
+This release fixes several problems that lose or break data.  Updating is recommended.
+
+## Notes on updating
+- update libchfs and chfsd together
+- clean the scratch directory when updating chfsd without pmemkv if it has files with ':' in the name.  Otherwise, those files are not found.  Flush the data to the backend directory before cleaning
+- the -s option was ignored without pmemkv.  If it is already specified, it is now the limit of the data in the scratch directory
+
+## New features
+- chfsd, chfsctl - -s option limits the data in the scratch directory without pmemkv.  With the backend directory, chunks over the limit are written to the backend directory, and only their metadata is kept in the scratch directory.  Default is no limit
+- chfsd - with pmemkv and the backend directory, chunks are evicted in the same way when the data exceeds 70% of the pool except 32 MiB
+- chfsd, chfsctl - a size of the -s option can have a suffix, like 100GiB
+- chfsd - when the scratch directory is full, files are created and written in the backend directory
+- chfsd - a failed flush is retried, and dirty data left by the previous execution is flushed at start
+- O_APPEND is supported.  The file position is set to the end of the file only at open.  See README.md for the limitations
+- O_EXCL is supported
+
+## Updated features
+- (libchfs) chfs_create() with O_CREAT and without O_TRUNC does not truncate an existing file
+- (libchfs) an existing file without the write permission of the owner cannot be opened to write or truncated.  It fails by EACCES
+- (libchfs) no space is reported by ENOSPC instead of EPERM and EIO
+- (libchfs) asynchronous reads report errors of the server
+- (chfuse) symbolic links are resolved by the kernel.  An absolute target refers to the path of the host, not to the path in CHFS
+
+## Bug fixes
+- (libchfs) old data remains after a file is opened by O_TRUNC and shorter data is written
+- (libchfs) an asynchronous write without space returns success, or does not write a part of the data to the backend directory
+- (libchfs) cp of a file fails with CHFS-zpoline since st_dev is not set
+- (chfsd) a partial write at the start of a chunk only in the backend directory hides the rest of the chunk
+- (chfsd) data in the backend directory is broken or hidden when the scratch directory is full
+- (chfsd) a partial write of a file without the read permission overwrites the data in the backend directory with zero
+- (chfsd) a file created with a read-only mode is empty, or only its first chunk is flushed with pmemkv
+- (chfsd) metadata is lost when the pool of pmemkv is full
+- (chfsd) a file such as log:1 and a chunk of log are the same file in the scratch directory without pmemkv
+- (chfsd) chfs_sync() may return before the data is flushed
+- (chfsd) crash when an RPC is received before the initialization finishes
+- (chfsd) readlink of a symbolic link only in the backend directory returns the data of the file that it refers to
+- (chfuse) symbolic links do not work
+
+## Known problems
+- a client may rarely crash in margo_iforward_timed() by a bug of Mochi-margo up to 0.24.5.  It is already fixed in the main branch of Mochi-margo, and is expected in the next release (https://github.com/otatebe/chfs/issues/62)
+- data cached first is not replaced after the limit is reached.  New data is read from and written to the backend directory (https://github.com/otatebe/chfs/issues/69)
+- truncate(2) and ftruncate(2) do not truncate the file in the backend directory.  Only O_TRUNC does
+
 # Release note for CHFS/Cache 3.2.0 (2026/12/25)
 
 ## New API
